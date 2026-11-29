@@ -1,0 +1,470 @@
+//! dhmis-dash: one small program that serves the DHMIS dashboard.
+//!
+//! - every engagement tab gets its own Claude terminal (a real PTY running `claude`), kept alive when no
+//!   browser is connected, replayed to every screen that connects (PC and phone see the same session);
+//! - .worker/events.jsonl (written by agent/delegate.py) is tailed and pushed live, so the page can draw a card per
+//!   worker run on that engagement's canvas.
+//!
+//! Plain HTTP, no login yet: it listens on 127.0.0.1 unless you pass --host.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as UrlPath, State};
+use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use bytes::Bytes;
+use clap::Parser;
+use futures_util::{SinkExt, StreamExt};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use tokio::sync::broadcast;
+
+/// The tab that is not tied to an engagement (events with eng "unassigned").
+const GENERAL: &str = "general";
+const SCROLLBACK: usize = 2 * 1024 * 1024; // bytes of terminal output kept per tab, replayed on connect
+const EVENT_HISTORY: usize = 50_000; // event lines kept in memory, replayed on connect
+
+#[derive(RustEmbed)]
+#[folder = "web/dist/"]
+struct Assets;
+
+#[derive(Parser, Debug)]
+#[command(version, about = "DHMIS dashboard: Claude's terminal and every worker, live, per engagement")]
+struct Args {
+    /// Address to listen on. 127.0.0.1 = this machine only. Use your NetBird IP (or 0.0.0.0 = every network) to
+    /// reach it from other devices. There is NO login yet: anyone who can reach it gets a shell.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: IpAddr,
+    /// Port to listen on.
+    #[arg(long, default_value_t = 8765)]
+    port: u16,
+    /// The DHMIS folder (the one with agent/delegate.py). Default: found from the current folder upwards.
+    #[arg(long)]
+    root: Option<PathBuf>,
+    /// The program each tab runs.
+    #[arg(long, default_value = "claude")]
+    cmd: String,
+}
+
+struct Session {
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
+    scrollback: Mutex<VecDeque<u8>>,
+    tx: broadcast::Sender<Bytes>,
+    alive: AtomicBool,
+}
+
+struct AppState {
+    root: PathBuf,
+    cmd: String,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    events_tx: broadcast::Sender<String>,
+    events: Mutex<VecDeque<String>>,
+}
+
+type Shared = Arc<AppState>;
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    let root = match args.root.clone().or_else(find_root) {
+        Some(r) => r.canonicalize().unwrap_or(r),
+        None => {
+            eprintln!("Can't find the DHMIS folder (agent/delegate.py). Run this inside it, or pass --root <folder>.");
+            std::process::exit(2);
+        }
+    };
+    let (events_tx, _) = broadcast::channel(4096);
+    let state = Arc::new(AppState {
+        root: root.clone(),
+        cmd: args.cmd.clone(),
+        sessions: Mutex::new(HashMap::new()),
+        events_tx,
+        events: Mutex::new(VecDeque::new()),
+    });
+    {
+        let st = state.clone();
+        std::thread::spawn(move || tail_events(st));
+    }
+
+    let app = Router::new()
+        .route("/api/tabs", get(api_tabs))
+        .route("/api/prompt/{run}", get(api_prompt))
+        .route("/ws/events", get(ws_events))
+        .route("/ws/term/{tab}", get(ws_term))
+        .fallback(static_file)
+        .layer(middleware::from_fn(guard_origin))
+        .with_state(state.clone());
+
+    let addr = SocketAddr::new(args.host, args.port);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Can't listen on {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("DHMIS dashboard: http://{addr}   (project: {})", root.display());
+    if !args.host.is_loopback() {
+        eprintln!();
+        eprintln!("  WARNING: listening on {} with NO LOGIN.", args.host);
+        eprintln!("  Anyone who can reach this address gets a Claude terminal on this machine.");
+        if args.host.is_unspecified() {
+            eprintln!("  0.0.0.0 means EVERY network this machine is on, not only NetBird; --host <netbird ip> is safer.");
+        }
+        eprintln!();
+    }
+    // Ctrl-C / SIGTERM: stop every Claude we started, then exit (open websockets would keep a graceful stop waiting).
+    let st = state.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        for s in st.sessions.lock().unwrap().values() {
+            let _ = s.child.lock().unwrap().kill();
+        }
+        println!("stopped");
+        std::process::exit(0);
+    });
+    axum::serve(listener, app).await.ok();
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// No login yet, so at least stop other web pages from driving the terminal:
+/// - Host must be an IP address or localhost (blocks DNS-rebinding: a site whose name points at this machine);
+/// - a browser request that carries an Origin must come from this page itself (blocks any other open tab from
+///   opening a websocket to 127.0.0.1 and typing into Claude).
+async fn guard_origin(headers: HeaderMap, req: Request<axum::body::Body>, next: Next) -> Response {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    if !host_ok(host) {
+        return (StatusCode::FORBIDDEN, "open the dashboard by IP address or localhost").into_response();
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        if origin != format!("http://{host}") && origin != format!("https://{host}") {
+            return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn host_ok(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("") // [::1]:8765
+    } else {
+        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok()
+}
+
+/// The DHMIS folder: the first folder from the current one upwards that has agent/delegate.py.
+fn find_root() -> Option<PathBuf> {
+    let mut d = std::env::current_dir().ok()?;
+    loop {
+        if d.join("agent").join("delegate.py").is_file() {
+            return Some(d);
+        }
+        if !d.pop() {
+            return None;
+        }
+    }
+}
+
+/// Engagement folders, the way .claude/hooks/_scope.py lists them (no _TEMPLATE, nothing starting with . or _).
+fn engagements(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(root.join("engagements"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| !n.starts_with('_') && !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+fn valid_tab(root: &Path, tab: &str) -> bool {
+    tab == GENERAL || engagements(root).iter().any(|e| e == tab)
+}
+
+async fn api_tabs(State(st): State<Shared>) -> Json<serde_json::Value> {
+    let sessions = st.sessions.lock().unwrap();
+    let mut tabs = vec![serde_json::json!({"id": GENERAL, "name": "general", "engagement": false,
+        "running": sessions.get(GENERAL).map(|s| s.alive.load(Ordering::Relaxed)).unwrap_or(false)})];
+    for e in engagements(&st.root) {
+        let running = sessions.get(&e).map(|s| s.alive.load(Ordering::Relaxed)).unwrap_or(false);
+        tabs.push(serde_json::json!({"id": e, "name": e, "engagement": true, "running": running}));
+    }
+    Json(serde_json::json!({"tabs": tabs, "cmd": st.cmd}))
+}
+
+/// The full prompt a worker got (.worker/run-<id>.prompt.md). Run ids are 8 hex characters, nothing else.
+async fn api_prompt(State(st): State<Shared>, UrlPath(run): UrlPath<String>) -> Response {
+    if run.len() != 8 || !run.chars().all(|c| c.is_ascii_hexdigit()) {
+        return (StatusCode::BAD_REQUEST, "bad run id").into_response();
+    }
+    match std::fs::read_to_string(st.root.join(".worker").join(format!("run-{run}.prompt.md"))) {
+        Ok(t) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], t).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "no prompt saved for this run").into_response(),
+    }
+}
+
+async fn static_file(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    let (file, name) = match Assets::get(path) {
+        Some(f) => (f, path),
+        None => match Assets::get("index.html") {
+            Some(f) => (f, "index.html"),
+            None => return (StatusCode::NOT_FOUND, "page not built: run build.sh").into_response(),
+        },
+    };
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    ([(header::CONTENT_TYPE, mime.as_ref().to_string())], file.data.into_owned()).into_response()
+}
+
+// --- Events: tail .worker/events.jsonl ------------------------------------------------------------
+
+fn tail_events(st: Shared) {
+    let path = st.root.join(".worker").join("events.jsonl");
+    let mut offset: u64 = 0;
+    let mut rest = String::new();
+    loop {
+        if let Ok(mut f) = std::fs::File::open(&path) {
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if len < offset {
+                offset = 0; // the file was cleared: start again
+                rest.clear();
+            }
+            if len > offset && f.seek(SeekFrom::Start(offset)).is_ok() {
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_ok() {
+                    offset += buf.len() as u64;
+                    rest.push_str(&String::from_utf8_lossy(&buf));
+                    while let Some(i) = rest.find('\n') {
+                        let line: String = rest.drain(..=i).collect();
+                        let line = line.trim();
+                        if line.is_empty() || serde_json::from_str::<serde_json::Value>(line).is_err() {
+                            continue; // half-written or broken line: skip it
+                        }
+                        let mut h = st.events.lock().unwrap();
+                        h.push_back(line.to_string());
+                        while h.len() > EVENT_HISTORY {
+                            h.pop_front();
+                        }
+                        let _ = st.events_tx.send(line.to_string());
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+async fn ws_events(ws: WebSocketUpgrade, State(st): State<Shared>) -> Response {
+    ws.on_upgrade(move |socket| events_socket(socket, st))
+}
+
+async fn events_socket(mut socket: WebSocket, st: Shared) {
+    let mut rx = st.events_tx.subscribe();
+    let history: Vec<String> = st.events.lock().unwrap().iter().cloned().collect();
+    for chunk in history.chunks(500) {
+        if socket.send(Message::Text(chunk.join("\n").into())).await.is_err() {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(line) => if socket.send(Message::Text(line.into())).await.is_err() { return; },
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                _ => {}
+            },
+        }
+    }
+}
+
+// --- Terminals: one PTY per tab -------------------------------------------------------------------
+
+fn spawn_session(st: &AppState, tab: &str) -> Result<Arc<Session>, String> {
+    let pty = native_pty_system();
+    let pair = pty
+        .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
+        .map_err(|e| format!("can't open a terminal: {e}"))?;
+    let mut cmd = CommandBuilder::new(&st.cmd);
+    cmd.cwd(&st.root);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    if tab != GENERAL {
+        cmd.env("DHMIS_ENGAGEMENT", tab); // delegate.py tags every event with it; session_start.py reports it
+    } else {
+        cmd.env_remove("DHMIS_ENGAGEMENT");
+    }
+    let child = pair.slave.spawn_command(cmd).map_err(|e| format!("can't start '{}': {e}", st.cmd))?;
+    drop(pair.slave);
+    let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    let (tx, _) = broadcast::channel(1024);
+    let s = Arc::new(Session {
+        writer: Mutex::new(writer),
+        master: Mutex::new(pair.master),
+        child: Mutex::new(child),
+        scrollback: Mutex::new(VecDeque::new()),
+        tx,
+        alive: AtomicBool::new(true),
+    });
+    let s2 = s.clone();
+    std::thread::spawn(move || pump_output(s2, reader));
+    Ok(s)
+}
+
+/// Terminal output -> scrollback + every connected screen. Ends when the program exits.
+fn pump_output(s: Arc<Session>, mut reader: Box<dyn Read + Send>) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let data = Bytes::copy_from_slice(&buf[..n]);
+                {
+                    let mut sb = s.scrollback.lock().unwrap();
+                    sb.extend(&buf[..n]);
+                    let over = sb.len().saturating_sub(SCROLLBACK);
+                    sb.drain(..over);
+                }
+                let _ = s.tx.send(data);
+            }
+        }
+    }
+    s.alive.store(false, Ordering::Relaxed);
+    let _ = s.child.lock().unwrap().wait();
+    let note = Bytes::from_static(b"\r\n\x1b[33m[program ended: press Restart]\x1b[0m\r\n");
+    s.scrollback.lock().unwrap().extend(note.iter());
+    let _ = s.tx.send(note);
+}
+
+/// The tab's session: started the first time someone opens the tab (or after Restart), kept alive afterwards.
+fn get_session(st: &AppState, tab: &str, restart: bool) -> Result<Arc<Session>, String> {
+    let mut sessions = st.sessions.lock().unwrap();
+    if let Some(s) = sessions.get(tab) {
+        if !restart {
+            return Ok(s.clone());
+        }
+        let _ = s.child.lock().unwrap().kill();
+    }
+    let s = spawn_session(st, tab)?;
+    if let Some(old) = sessions.insert(tab.to_string(), s.clone()) {
+        let _ = old.tx.send(Bytes::new()); // tell the other screens on this tab to switch
+    }
+    Ok(s)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "t")]
+enum ClientMsg {
+    #[serde(rename = "in")]
+    Input { d: String },
+    #[serde(rename = "resize")]
+    Resize { cols: u16, rows: u16 },
+    #[serde(rename = "restart")]
+    Restart,
+}
+
+async fn ws_term(ws: WebSocketUpgrade, State(st): State<Shared>, UrlPath(tab): UrlPath<String>) -> Response {
+    if !valid_tab(&st.root, &tab) {
+        return (StatusCode::NOT_FOUND, "no such tab").into_response();
+    }
+    ws.on_upgrade(move |socket| term_socket(socket, st, tab))
+}
+
+async fn term_socket(socket: WebSocket, st: Shared, tab: String) {
+    let (mut tx_ws, mut rx_ws) = socket.split();
+    let mut session = match get_session(&st, &tab, false) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tx_ws.send(Message::Text(serde_json::json!({"t": "error", "msg": e}).to_string().into())).await;
+            return;
+        }
+    };
+    'outer: loop {
+        // Replay what this tab printed so far, then follow it live.
+        let mut rx = session.tx.subscribe();
+        let past: Vec<u8> = session.scrollback.lock().unwrap().iter().copied().collect();
+        if tx_ws.send(Message::Text(r#"{"t":"reset"}"#.into())).await.is_err() {
+            break;
+        }
+        if !past.is_empty() && tx_ws.send(Message::Binary(past.into())).await.is_err() {
+            break;
+        }
+        loop {
+            tokio::select! {
+                out = rx.recv() => match out {
+                    // An empty chunk = this session was replaced (Restart from another screen): follow the new one.
+                    Ok(b) if b.is_empty() => {
+                        if let Ok(s) = get_session(&st, &tab, false) { session = s; }
+                        continue 'outer;
+                    }
+                    Ok(b) => if tx_ws.send(Message::Binary(b)).await.is_err() { break 'outer; },
+                    // Too slow (a phone on a bad link): output was dropped, so redraw from the scrollback.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue 'outer,
+                    Err(_) => {}
+                },
+                msg = rx_ws.next() => {
+                    let text = match msg {
+                        Some(Ok(Message::Text(t))) => t.to_string(),
+                        Some(Ok(Message::Binary(b))) => String::from_utf8_lossy(&b).to_string(),
+                        Some(Ok(_)) => continue,
+                        _ => break 'outer,
+                    };
+                    match serde_json::from_str::<ClientMsg>(&text) {
+                        Ok(ClientMsg::Input { d }) => {
+                            let mut w = session.writer.lock().unwrap();
+                            let _ = w.write_all(d.as_bytes());
+                            let _ = w.flush();
+                        }
+                        Ok(ClientMsg::Resize { cols, rows }) if cols > 0 && rows > 0 => {
+                            // One terminal, several screens: the last screen that resized (or typed) sets the size.
+                            let _ = session.master.lock().unwrap().resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+                        }
+                        Ok(ClientMsg::Restart) => {
+                            match get_session(&st, &tab, true) {
+                                Ok(s) => { session = s; continue 'outer; }
+                                Err(e) => {
+                                    let _ = tx_ws.send(Message::Text(serde_json::json!({"t": "error", "msg": e}).to_string().into())).await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
