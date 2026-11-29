@@ -41,6 +41,18 @@ security tools directly on the VM, always inside `SCOPE.md`.
    executor allowlist, worker notes).
 6. Then ask Claude for work ("enumerate services on the box"). It plans, hands pieces out, checks them, and writes up.
 
+## The dashboard (optional)
+
+A web page that shows everything live: a tab per engagement, Claude's terminal in each tab, and a card on a canvas for
+every worker with its whole output. Works from your phone over a VPN too. Kali / Linux only.
+
+```bash
+./dashboard/get.sh           # download the ready-made program (no Rust or Node.js needed)
+./dashboard/bin/dhmis-dash   # then open http://127.0.0.1:8765
+```
+
+Details, flags and building it yourself: [dashboard/README.md](dashboard/README.md).
+
 ## The pieces
 
 | Piece | What it is, simply |

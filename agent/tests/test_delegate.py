@@ -1072,5 +1072,40 @@ class ModesAndCap(unittest.TestCase):
                 d.ROOT = old
 
 
+
+class DashboardEvents(unittest.TestCase):
+    def test_events_jsonl(self):
+        with tempfile.TemporaryDirectory() as t:
+            with mock.patch.dict(os.environ, {'DHMIS_ENGAGEMENT': 'lab1'}):
+                live = d.Live('dee00001', root=t)
+            live.role = 'recon-analyst'
+            live.start('codex gpt', 'THE PROMPT')
+            long = 'x' * 500
+            live.feed(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'line1\n' + long}}).encode() + b'\n')
+            live.feed(json.dumps({'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'nmap -sV x'}}).encode() + b'\n')
+            ev = [json.loads(x) for x in (Path(t) / '.worker' / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
+            kinds = [e['kind'] for e in ev]
+            self.assertEqual(kinds, ['start', 'says', 'run'])
+            self.assertTrue(all(e['eng'] == 'lab1' and e['role'] == 'recon-analyst' and e['run'] == 'dee00001' for e in ev))
+            self.assertEqual(ev[1]['text'], 'line1\n' + long)   # uncut, unlike live.log
+            self.assertIn('THE PROMPT', (Path(t) / '.worker' / 'run-dee00001.prompt.md').read_text(encoding='utf-8'))
+
+    def test_close_ends_an_open_run_once(self):
+        with tempfile.TemporaryDirectory() as t:
+            live = d.Live('dee00002', root=t)
+            live.close(3, 'never began')                 # no begin: nothing written
+            live.event('begin', 'task')
+            live.close(6, 'boom')                        # began, no end: an end is written
+            live.close(6, 'again')                       # only once
+            ev = [json.loads(x) for x in (Path(t) / '.worker' / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
+            self.assertEqual([e['kind'] for e in ev], ['begin', 'end'])
+            self.assertEqual((ev[1]['code'], ev[1]['error']), (6, 'boom'))
+
+    def test_event_kind(self):
+        self.assertEqual(d.event_kind('STOPPING THE WORKER: x'), 'stop')
+        self.assertEqual(d.event_kind('=== OK after 3s'), 'result')
+        self.assertEqual(d.event_kind('whatever'), 'info')
+
+
 if __name__ == '__main__':
     unittest.main()

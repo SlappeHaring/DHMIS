@@ -33,5 +33,11 @@ if state == 'ok':
 for n in names if state in ('ok', 'ambiguous') else []:
     if 'NOT WRITTEN YET' in _scope.read(root / 'engagements' / n / 'GOAL.md'):
         facts.append(f'engagements/{n}/GOAL.md is not written yet.')
+tab = os.environ.get('DHMIS_ENGAGEMENT', '').strip()
+if tab:   # started from a dashboard tab (dashboard/): which engagement this terminal belongs to
+    known = tab in [e.name for e in _scope.engagements(root)]
+    facts.append(f'This session was opened from the dashboard tab for engagement {tab}'
+                 + ('' if known else ' (no such folder under engagements/)')
+                 + '; workers you start are shown on that tab. Still confirm scope as usual.')
 if facts:
     print('Engagement status (from .claude/hooks/session_start.py): ' + ' '.join(facts))

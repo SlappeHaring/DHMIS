@@ -739,6 +739,39 @@ def _claude_event(e, t):
     return out or None
 
 
+EVENT_KINDS = (('--- start', 'start'), ('started', 'started'), ('tool', 'tool'), ('done', 'done'), ('RUN', 'run'),
+               ('thinks', 'thinks'), ('edit', 'edit'), ('search', 'web'), ('fetch', 'web'), ('check', 'check'),
+               ('STOPPING', 'stop'), ('waiting', 'waiting'), ('finished', 'finished'), ('turn done', 'turn'),
+               ('ERROR', 'error'), ('error', 'error'), ('RATE LIMITED', 'error'), ('===', 'result'))
+
+
+def event_kind(text):
+    """A live line -> the dashboard's event kind (start, tool, run, check, stop, ...; 'info' otherwise)."""
+    s = str(text)
+    return next((k for p, k in EVENT_KINDS if s.startswith(p)), 'info')
+
+
+def message_text(line):
+    """A raw output line -> the whole text of a worker message (Codex agent_message, Claude assistant text), or ''.
+    agy sends its reply in pieces; Live._reply_text handles those."""
+    if '"agent_message"' not in line and '"assistant"' not in line:
+        return ''
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return ''
+    if not isinstance(e, dict):
+        return ''
+    it = e.get('item') if isinstance(e.get('item'), dict) else {}
+    if e.get('type') == 'item.completed' and it.get('type') == 'agent_message':
+        return str(it.get('text') or '').strip()
+    if e.get('type') == 'assistant':
+        msg = e.get('message') if isinstance(e.get('message'), dict) else {}
+        parts = msg.get('content') if isinstance(msg.get('content'), list) else []
+        return '\n'.join(str(c.get('text') or '') for c in parts if isinstance(c, dict) and c.get('type') == 'text').strip()
+    return ''
+
+
 def live_line(line):
     """A raw output line -> readable text or None. Never raises: it runs while a worker is going."""
     s = line.strip()
@@ -760,6 +793,10 @@ class Live:
         d.mkdir(exist_ok=True)
         self.run_id, self.raw, self.live = run_id, d / f'run-{run_id}.log', d / 'live.log'
         self.who = 'delegate'
+        self.role = ''   # set by main(); goes into every dashboard event
+        self.events = d / 'events.jsonl'   # structured copy of the live view, for the dashboard (agent/../dashboard)
+        self.engagement = os.environ.get('DHMIS_ENGAGEMENT') or 'unassigned'   # set by the dashboard's tab
+        self.began = self.ended = False   # a run that began must always end on the dashboard (see close())
         self.text = ''   # agy reply text that has no line end yet
         self.commands, self._seen = [], set()   # every command the worker started (Codex and agy), in order
         self.guard = None   # (base, allowlist, max commands): set by main(); breaks the rules -> stop the worker now
@@ -769,7 +806,32 @@ class Live:
         self.echo = sys.stderr.isatty()   # run by hand in a terminal: show it there too
         self.raw.touch()
 
+    def event(self, kind, text='', **extra):
+        """One structured line in .worker/events.jsonl for the dashboard. Uncut text. A single os.write on an
+        O_APPEND descriptor, so parallel workers' lines never interleave. Never raises."""
+        try:
+            rec = {'ts': round(time.time(), 3), 'run': self.run_id, 'eng': self.engagement, 'role': self.role,
+                   'who': self.who, 'kind': kind, 'text': str(text)}
+            rec.update(extra)
+            self.began = self.began or kind == 'begin'
+            self.ended = self.ended or kind == 'end'
+            fd = os.open(self.events, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, (json.dumps(rec, ensure_ascii=False) + '\n').encode('utf-8'))
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
+
+    def close(self, code, error):
+        """The run stopped before its normal end (an error, Ctrl-C, killed): tell the dashboard, so its card does not
+        stay 'running' forever. Does nothing if the run never began or already ended. Never raises."""
+        if self.began and not self.ended:
+            self.event('end', '', code=code, label=LABELS.get(code, 'ENDED EARLY'), error=error, files_changed=[], denied=[])
+
     def say(self, text):
+        if not str(text).startswith('says: '):   # worker messages go to the dashboard uncut, from feed()
+            self.event(event_kind(text), text)
         line = f"{time.strftime('%H:%M:%S')} [{self.run_id} {self.who}] {text}"
         try:
             with open(self.live, 'a', encoding='utf-8') as f:
@@ -784,6 +846,12 @@ class Live:
         self.who = who
         with open(self.raw, 'a', encoding='utf-8') as f:
             f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {who}: prompt =====\n{prompt}\n===== output =====\n")
+        pf = self.raw.with_name(f'run-{self.run_id}.prompt.md')   # the dashboard's "input card"
+        try:
+            with open(pf, 'a', encoding='utf-8') as f:
+                f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {who} =====\n{prompt}\n")
+        except OSError:
+            pass
         self.say(f'--- start (prompt: {len(prompt)} chars, in {self.raw.name})')
 
     def feed(self, data, final=False):
@@ -794,6 +862,9 @@ class Live:
         for raw in lines:
             line = raw.decode('utf-8', errors='replace')
             try:
+                full = message_text(line)   # a whole worker message (Codex, Claude): uncut, for the dashboard
+                if full:
+                    self.event('says', full)
                 self._reply_text(line)
                 self._command(line)
                 self._web(line)
@@ -897,12 +968,14 @@ class Live:
         *whole, self.text = self.text.split('\n')
         for x in whole:
             if x.strip():
+                self.event('says', x)
                 self.say(_cut(f'says: {x}'))
         if st.get('state') == 'DONE':
             self._flush_text()
 
     def _flush_text(self):
         if self.text.strip():
+            self.event('says', self.text)
             self.say(_cut(f'says: {self.text}'))
         self.text = ''
 
@@ -1436,6 +1509,7 @@ def main(argv=None):
         check = {'skipped': why_not}
     if check_cmd and base == 'reviewer' and not a.conversation:
         check = run_check(check_cmd, a.check_timeout_sec)
+    lead_task = task   # what the Lead asked, before the rules are added: the dashboard's input card
     task = build_prompt(task, base, a.role, role_body, rules, proj, notes, a.include, a.conversation, check)
 
     ctx = Ctx()
@@ -1444,6 +1518,9 @@ def main(argv=None):
     run_id = uuid.uuid4().hex[:8]       # one per run: parallel workers don't overwrite each other
     run_file = f'.worker/run-{run_id}.json'
     ctx.log = live = Live(run_id)
+    live.role = a.role
+    live.event('begin', lead_task, base=base, after=a.after, files=a.files or [])
+    _watch_run(live)
     live.guard = (base, parse_allow(proj.get('exec_allow', '')), a.max_commands)
     live.web_block = scope_block(ROOT)
     print(f'live: tail -f .worker/live.log  (run {run_id}; full output + prompts: .worker/run-{run_id}.log)',
@@ -1543,6 +1620,10 @@ def main(argv=None):
     live.who = 'delegate'
     live.say(f"=== {LABELS.get(res['code'], res['code'])} after {res['seconds']}s | files: "
              + ('; '.join(res['files_changed']) or 'none'))
+    live.event('end', str(res.get('response') or ''), code=res['code'], label=LABELS.get(res['code'], str(res['code'])),
+               seconds=res['seconds'], worker=res.get('worker'), files_changed=res['files_changed'],
+               denied=res.get('denied') or [], error=res.get('error'), after=a.after,
+               tokens={k: res.get(k) for k in ('input_tokens', 'cache_read_tokens', 'output_tokens')})
     json_out = json.dumps(res, indent=2, ensure_ascii=False)
     for f in (run_file, '.worker/last.json'):
         (ROOT / f).write_text(json_out, encoding='utf-8')
@@ -1578,9 +1659,36 @@ def main(argv=None):
     return int(res['code'])
 
 
+_LIVE = None   # the running Live, so an early exit can still close its dashboard card
+
+
+def _watch_run(live):
+    """Make sure the dashboard sees an 'end' for this run however the script stops: a normal exit or an exception
+    (atexit), or SIGTERM (e.g. a background task being stopped). SIGTERM keeps its usual effect afterwards."""
+    global _LIVE
+    _LIVE = live
+    import atexit
+    atexit.register(lambda: live.close(-1, 'delegate.py exited before the run finished'))
+    if hasattr(signal, 'SIGTERM'):
+        def on_term(signum, frame):
+            live.close(-1, 'stopped (SIGTERM) before the run finished')
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGTERM, on_term)
+        except ValueError:   # not the main thread (tests): atexit still covers it
+            pass
+
+
 if __name__ == '__main__':
     try:
         sys.exit(main())
     except Fail as e:
+        if _LIVE:
+            _LIVE.close(e.code, str(e))
         print(f'ERROR: {e}', file=sys.stderr)
         sys.exit(e.code)
+    except KeyboardInterrupt:
+        if _LIVE:
+            _LIVE.close(-1, 'stopped (Ctrl-C) before the run finished')
+        raise
