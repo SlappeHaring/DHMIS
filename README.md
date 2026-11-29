@@ -25,8 +25,8 @@ security tools directly on the VM, always inside `SCOPE.md`.
 
 1. Clone this repo onto the isolated VM:
    ```bash
-   git clone https://github.com/rookmelder/cyber-agent.git
-   cd cyber-agent
+   git clone https://github.com/SlappeHaring/DHMIS.git
+   cd DHMIS
    ```
 2. Set up the tools (you don't need everything): see [agent/setup/README.md](agent/setup/README.md). No API keys —
    workers run through **agy** (Google AI Pro) and **Codex** (ChatGPT plan). For live tool-running, install
@@ -36,19 +36,27 @@ security tools directly on the VM, always inside `SCOPE.md`.
    before anything runs**) and `engagements/<name>/GOAL.md` (what you want tested, in your own words).
 4. Copy the project template to the repo root: `cp PROJECT.example.md PROJECT.md` (Claude fills it in next; the
    filled copy stays local and is never committed).
-5. Open the folder in Claude Code and say "let's start". Claude confirms which engagement is active, checks which
-   worker tools you have, confirms scope, proposes the roles, and fills in `PROJECT.md` (the check command, the
-   executor allowlist, worker notes).
-6. Then ask Claude for work ("enumerate services on the box"). It plans, hands pieces out, checks them, and writes up.
+5. (Optional) Get the dashboard, to see everything live in your browser (or on your phone over a VPN):
+   `./dashboard/get.sh` then `./dashboard/bin/dhmis-dash` and open http://127.0.0.1:8765. Nothing to install. See
+   [The dashboard](#the-dashboard-optional) below.
+6. Open the folder in Claude Code (or a dashboard tab's Claude node) and say "let's start". Claude confirms which
+   engagement is active, checks which worker tools you have, confirms scope, proposes the roles, and fills in
+   `PROJECT.md` (the check command, the executor allowlist, worker notes).
+7. Then ask Claude for work ("enumerate services on the box"). It plans, hands pieces out, checks them, and writes up.
 
 ## The dashboard (optional)
 
-A web page that shows everything live: a tab per engagement, Claude's terminal in each tab, and a card on a canvas for
-every worker with its whole output. Works from your phone over a VPN too. Kali / Linux only.
+A web page that shows everything live. Kali / Linux only; works from your phone over a VPN too.
+- **A tab per engagement**, each with its own Claude: the **Claude CLI runs inside the Lead node** on an open canvas
+  (type straight into it; ⤢ makes it big).
+- **A card per worker** branching off the Lead, with its whole output as it happens; a reviewer/tester is wired to the
+  run it checks. **Input** shows what Claude asked and the full prompt the worker got.
+- **Finished workers move to History** after 30 s, so the canvas stays readable.
 
 ```bash
 ./dashboard/get.sh           # download the ready-made program (no Rust or Node.js needed)
 ./dashboard/bin/dhmis-dash   # then open http://127.0.0.1:8765
+./dashboard/bin/dhmis-dash --host <vpn-ip>   # reach it from your phone (no login yet: keep it on your own network)
 ```
 
 Details, flags and building it yourself: [dashboard/README.md](dashboard/README.md).
@@ -123,7 +131,7 @@ Every role's model chain ends with `claude:` entries; full mode skips them, clau
    Every exploit is still reviewed by the security-reviewer and by Claude before anything runs it.
 6. **Findings**: Gemini Flash fills one `templates/finding.yaml` per confirmed finding; Claude checks it.
 
-Watch it all live: `tail -f .worker/live.log`. At most 3 agy, 2 Codex and 3 Claude workers run at once (`max_*` in
+Watch it all live: the dashboard, or `tail -f .worker/live.log`. At most 3 agy, 2 Codex and 3 Claude workers run at once (`max_*` in
 `PROJECT.md`); more wait their turn.
 
 ## The executor: the worker that runs commands
@@ -143,7 +151,8 @@ but inside `SCOPE.md`):
 - **Logged.** Every command goes into the run's `.worker/run-*.json`; the full raw output (prompts, every command's
   output) is in `.worker/run-*.log`, so nothing executes unseen.
 - **Live view.** `tail -f .worker/live.log` in a second terminal shows every worker as it works (tools, commands,
-  what it says, the check), one tagged line per step. Always on.
+  what it says, the check), one tagged line per step. Always on. The dashboard shows the same, uncut, as a card per
+  worker (from `.worker/events.jsonl`).
 - **agy** additionally gates commands through agy's own global allowlist; **Codex** workers run the binaries directly
   (they can't reach MCP, since their user config is stripped for safety).
 
@@ -190,7 +199,9 @@ but inside `SCOPE.md`):
 | `agent/notes/` | Measurements and lessons about the setup itself, one small note each. |
 | `templates/` | Role template and note templates. |
 | `.agents/agents/` | Trimmed tool sets for agy workers (incl. `w-executor`, the one with a command tool). |
-| `.worker/` | Scratch space for tasks, results and logs (not committed). |
+| `.worker/` | Scratch space for tasks, results and logs (not committed), incl. `events.jsonl` for the dashboard. |
+| `dashboard/` | The dashboard: a Rust web server + page (`get.sh` downloads it, `build.sh` builds it). See [dashboard/README.md](dashboard/README.md). |
+| `.github/workflows/` | Builds the dashboard for Linux and attaches it to a GitHub Release on every `v*` tag. |
 
 ## Known weak spots
 
