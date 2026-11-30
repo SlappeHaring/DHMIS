@@ -5,6 +5,8 @@
 //! - .worker/events.jsonl (written by agent/delegate.py) is tailed and pushed live, so the page can draw a card per
 //!   worker run on that engagement's canvas.
 //!
+//! - every engagement tab has a Files panel: browse engagements/<name>/ and edit its text files in the page.
+//!
 //! Plain HTTP, no login yet: it listens on 127.0.0.1 unless you pass --host.
 
 use std::collections::{HashMap, VecDeque};
@@ -16,11 +18,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use std::hash::{Hash, Hasher};
 use axum::{Json, Router};
 use bytes::Bytes;
 use clap::Parser;
@@ -102,6 +105,8 @@ async fn main() {
     let app = Router::new()
         .route("/api/tabs", get(api_tabs))
         .route("/api/prompt/{run}", get(api_prompt))
+        .route("/api/files/{tab}", get(api_files))
+        .route("/api/file/{tab}", get(api_file_read).put(api_file_write).layer(DefaultBodyLimit::max(SAVE_BODY_MAX)))
         .route("/ws/events", get(ws_events))
         .route("/ws/term/{tab}", get(ws_term))
         .fallback(static_file)
@@ -244,6 +249,202 @@ async fn static_file(uri: Uri) -> Response {
     };
     let mime = mime_guess::from_path(name).first_or_octet_stream();
     ([(header::CONTENT_TYPE, mime.as_ref().to_string())], file.data.into_owned()).into_response()
+}
+
+// --- Files: browse and edit engagements/<name>/ ---------------------------------------------------
+
+const MAX_EDIT: u64 = 5 * 1024 * 1024; // bigger files are listed but not opened in the editor
+/// A save's request body: the text as JSON, where one control character takes 6 bytes when escaped, plus the rest.
+const SAVE_BODY_MAX: usize = MAX_EDIT as usize * 6 + 64 * 1024;
+const MAX_LIST: usize = 5000; // entries listed per engagement (scans/ can grow large)
+
+/// The engagement's folder (canonical), or None for "general" / an unknown tab.
+fn eng_dir(root: &Path, tab: &str) -> Option<PathBuf> {
+    if tab == GENERAL || !engagements(root).iter().any(|e| e == tab) {
+        return None;
+    }
+    root.join("engagements").join(tab).canonicalize().ok()
+}
+
+/// A path the page sent, made safe: only plain names (no "..", no absolute path, no drive), and after resolving
+/// symlinks it must still be inside the engagement folder. Works for files that don't exist yet (new file).
+fn safe_path(base: &Path, rel: &str) -> Result<PathBuf, &'static str> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty() || rel_path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err("bad path");
+    }
+    let full = base.join(rel_path);
+    // Canonicalize the nearest part that exists, then check it is still inside the folder.
+    let mut existing = full.as_path();
+    while !existing.exists() {
+        existing = existing.parent().ok_or("bad path")?;
+    }
+    let real = existing.canonicalize().map_err(|_| "bad path")?;
+    if !real.starts_with(base) {
+        return Err("outside the engagement folder");
+    }
+    if existing == full.as_path() {
+        Ok(real)
+    } else {
+        Ok(real.join(full.strip_prefix(existing).map_err(|_| "bad path")?))
+    }
+}
+
+fn hash_of(bytes: &[u8]) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn err(code: StatusCode, msg: &str) -> Response {
+    (code, Json(serde_json::json!({"error": msg}))).into_response()
+}
+
+/// Every file and folder in the engagement (symlinks are listed but never followed or opened).
+async fn api_files(State(st): State<Shared>, UrlPath(tab): UrlPath<String>) -> Response {
+    let Some(base) = eng_dir(&st.root, &tab) else { return err(StatusCode::NOT_FOUND, "no such engagement") };
+    let mut out = Vec::new();
+    let mut stack = vec![base.clone()];
+    let mut cut = false;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.filter_map(|e| e.ok()) {
+            if out.len() >= MAX_LIST {
+                cut = true;
+                break;
+            }
+            let Ok(meta) = e.path().symlink_metadata() else { continue };
+            let rel = e.path().strip_prefix(&base).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            let kind = if meta.file_type().is_symlink() { "link" } else if meta.is_dir() { "dir" } else { "file" };
+            if kind == "dir" {
+                stack.push(e.path());
+            }
+            out.push(serde_json::json!({"path": rel, "kind": kind, "size": meta.len()}));
+        }
+    }
+    Json(serde_json::json!({"files": out, "cut": cut})).into_response()
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+/// One file as text, with a hash of its content (sent back on save to catch edits made meanwhile, e.g. by Claude).
+async fn api_file_read(State(st): State<Shared>, UrlPath(tab): UrlPath<String>, Query(q): Query<FileQuery>) -> Response {
+    let Some(base) = eng_dir(&st.root, &tab) else { return err(StatusCode::NOT_FOUND, "no such engagement") };
+    let p = match safe_path(&base, &q.path) { Ok(p) => p, Err(e) => return err(StatusCode::BAD_REQUEST, e) };
+    let meta = match std::fs::metadata(&p) { Ok(m) if m.is_file() => m, _ => return err(StatusCode::NOT_FOUND, "no such file") };
+    if meta.len() > MAX_EDIT {
+        return Json(serde_json::json!({"editable": false, "why": "too big to edit here", "size": meta.len()})).into_response();
+    }
+    let bytes = match std::fs::read(&p) { Ok(b) => b, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()) };
+    let hash = hash_of(&bytes);
+    if bytes.contains(&0) {
+        return Json(serde_json::json!({"editable": false, "why": "binary file", "size": meta.len(), "hash": hash})).into_response();
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Json(serde_json::json!({"editable": true, "text": text, "hash": hash, "size": meta.len()})).into_response(),
+        Err(_) => Json(serde_json::json!({"editable": false, "why": "not UTF-8 text", "size": meta.len(), "hash": hash})).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveBody {
+    path: String,
+    text: String,
+    /// Hash of the content the editor started from; None = a new file (refused if it already exists).
+    base: Option<String>,
+    /// true = save even if the file changed on disk since it was opened.
+    #[serde(default)]
+    force: bool,
+}
+
+/// Why a save was refused.
+#[derive(Debug, PartialEq)]
+enum SaveErr {
+    /// Changed on disk since the editor opened it: the text and hash on disk now.
+    Changed { text: String, hash: String },
+    /// A new file, but one with that name already exists.
+    Exists,
+    /// It was open in the editor, but has been deleted on disk since.
+    Deleted,
+    Io(String),
+}
+
+/// One save at a time: the check against the hash and the swap must not interleave with another save.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Save text to p, refusing if the file is not what the editor started from (base = its hash; None = a new file),
+/// unless force. Returns the new hash.
+fn save_file(p: &Path, text: &str, base: Option<&str>, force: bool) -> Result<String, SaveErr> {
+    let _one_at_a_time = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let current = match std::fs::read(p) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(SaveErr::Io(format!("can't read the file on disk: {e}"))),
+    };
+    if !force {
+        match (&current, base) {
+            (Some(cur), Some(h)) if hash_of(cur) != h => {
+                return Err(SaveErr::Changed { text: String::from_utf8_lossy(cur).to_string(), hash: hash_of(cur) })
+            }
+            (Some(_), None) => return Err(SaveErr::Exists),
+            (None, Some(_)) => return Err(SaveErr::Deleted),
+            _ => {}
+        }
+    }
+    let dir = p.parent().ok_or_else(|| SaveErr::Io("bad path".into()))?;
+    std::fs::create_dir_all(dir).map_err(|e| SaveErr::Io(format!("can't make the folder: {e}")))?;
+    // Write next to it under a name no other save uses, created owner-only (nothing readable by others even for a
+    // moment), then give it the old file's permissions (a 0600 file in loot/ stays 0600) and swap it in one step.
+    // A new file stays owner-only.
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}-{seq}.dhmis-save", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        if let Ok(m) = std::fs::metadata(p) {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        std::fs::rename(&tmp, p)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SaveErr::Io(format!("can't save: {e}")));
+    }
+    Ok(hash_of(text.as_bytes()))
+}
+
+async fn api_file_write(State(st): State<Shared>, UrlPath(tab): UrlPath<String>, Json(b): Json<SaveBody>) -> Response {
+    let Some(base) = eng_dir(&st.root, &tab) else { return err(StatusCode::NOT_FOUND, "no such engagement") };
+    let p = match safe_path(&base, &b.path) { Ok(p) => p, Err(e) => return err(StatusCode::BAD_REQUEST, e) };
+    if p.is_dir() {
+        return err(StatusCode::BAD_REQUEST, "that is a folder");
+    }
+    if b.text.len() as u64 > MAX_EDIT {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "too big to save here (the editor's limit is 5 MiB)");
+    }
+    match save_file(&p, &b.text, b.base.as_deref(), b.force) {
+        Ok(hash) => Json(serde_json::json!({"ok": true, "hash": hash})).into_response(),
+        Err(SaveErr::Changed { text, hash }) => (StatusCode::CONFLICT, Json(serde_json::json!({
+            "error": "changed on disk since you opened it", "text": text, "hash": hash}))).into_response(),
+        Err(SaveErr::Exists) => err(StatusCode::CONFLICT, "a file with that name already exists"),
+        Err(SaveErr::Deleted) => (StatusCode::CONFLICT, Json(serde_json::json!({
+            "error": "deleted on disk since you opened it", "deleted": true, "text": "", "hash": null}))).into_response(),
+        Err(SaveErr::Io(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 // --- Events: tail .worker/events.jsonl ------------------------------------------------------------
@@ -466,5 +667,94 @@ async fn term_socket(socket: WebSocket, st: Shared, tab: String) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dhmis-dash-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".dhmis-save")).collect()
+    }
+
+    #[test]
+    fn save_normal_and_stale() {
+        let d = tmpdir("stale");
+        let p = d.join("note.md");
+        std::fs::write(&p, "one").unwrap();
+        let h = save_file(&p, "two", Some(&hash_of(b"one")), false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        // Saving again from the first version is refused: someone (Claude) changed it meanwhile.
+        match save_file(&p, "three", Some(&hash_of(b"one")), false) {
+            Err(SaveErr::Changed { text, hash }) => { assert_eq!(text, "two"); assert_eq!(hash, h) }
+            other => panic!("expected Changed, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        assert!(leftovers(&d).is_empty());
+    }
+
+    #[test]
+    fn save_refuses_to_bring_back_a_deleted_file() {
+        let d = tmpdir("deleted");
+        let p = d.join("note.md");
+        std::fs::write(&p, "one").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(save_file(&p, "mine", Some(&hash_of(b"one")), false), Err(SaveErr::Deleted));
+        assert!(!p.exists());
+        // "Save anyway" (force) does recreate it.
+        save_file(&p, "mine", Some(&hash_of(b"one")), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine");
+    }
+
+    #[test]
+    fn new_file_never_overwrites() {
+        let d = tmpdir("new");
+        let p = d.join("sub").join("new.md");
+        save_file(&p, "a", None, false).unwrap();
+        assert_eq!(save_file(&p, "b", None, false), Err(SaveErr::Exists));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissions_kept_and_new_files_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("perm");
+        let p = d.join("loot.txt");
+        std::fs::write(&p, "x").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        save_file(&p, "y", Some(&hash_of(b"x")), false).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+        let n = d.join("fresh.txt");
+        save_file(&n, "z", None, false).unwrap();
+        assert_eq!(std::fs::metadata(&n).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn parallel_saves_from_the_same_version_only_one_wins() {
+        let d = tmpdir("race");
+        let p = d.join("note.md");
+        std::fs::write(&p, "base").unwrap();
+        let h = hash_of(b"base");
+        let wins: Vec<bool> = (0..8)
+            .map(|i| { let (p, h) = (p.clone(), h.clone()); std::thread::spawn(move || save_file(&p, &format!("w{i}"), Some(&h), false).is_ok()) })
+            .collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(wins.iter().filter(|w| **w).count(), 1);
+        assert!(leftovers(&d).is_empty());
+    }
+
+    #[test]
+    fn body_limit_fits_the_editor_limit() {
+        // A file the editor opens (up to MAX_EDIT) must also fit in a save request, even fully escaped.
+        assert!(SAVE_BODY_MAX as u64 >= MAX_EDIT * 6);
     }
 }
