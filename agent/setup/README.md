@@ -15,7 +15,7 @@ run it over MCP even with no worker tool).
 |---|---|---|
 | Claude Code | The Lead (required) | Your Claude plan |
 | git | Required (`delegate.py` uses `git status` to see what a worker changed) | Free |
-| Python 3.8+ | Required: runs `agent/delegate.py`, `agent/check_setup.py` and the hooks (standard library only) | Free |
+| Python 3.10+ | Required: runs `agent/delegate.py`, `agent/check_setup.py` and the hooks (standard library only). The tests need 3.11+ | Free |
 | agy (Google Antigravity CLI) | Gemini builders + the Claude Sonnet reviewer | Google AI Pro plan for real quota |
 | Codex CLI (OpenAI) | GPT builders, testers, reviewers, executor | Your ChatGPT plan — see [codex.md](codex.md) |
 | HexStrike (MCP) | Security tools (nmap, nuclei, ...) for the Lead and executor | Free (runs on the Kali VM) — see [hexstrike.md](hexstrike.md) |
