@@ -39,6 +39,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -473,12 +474,52 @@ def git_snapshot(root):
         except OSError:
             digest = None   # deleted
         snap[path] = (xy, digest)
+    snap.update(engagement_snapshot(root))   # git-ignored, but the work that matters most here
+    return snap
+
+
+ENG_HASH_MAX = 4 * 1024 * 1024   # engagement files up to this size are hashed; bigger ones (pcaps, big scans): size + mtime
+
+
+def engagement_snapshot(root):
+    """Every file under engagements/<name>/ (git ignores them on purpose, so git status never shows a worker's edit
+    to a finding or report) -> {path: ('EN', signature)}. _TEMPLATE and symlinks are skipped."""
+    snap = {}
+    base = Path(root) / 'engagements'
+    try:
+        names = [p for p in base.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(('_', '.'))]
+    except OSError:
+        return snap
+    for eng in names:
+        for d, dirs, files in os.walk(eng):
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not os.path.islink(os.path.join(d, x))]
+            for f in files:
+                full = os.path.join(d, f)
+                try:
+                    st = os.lstat(full)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size <= ENG_HASH_MAX:
+                        with open(full, 'rb') as fh:
+                            sig = hashlib.sha1(fh.read()).hexdigest()
+                    else:
+                        sig = f'{st.st_size}:{st.st_mtime_ns}'
+                except OSError:
+                    continue
+                snap[os.path.relpath(full, str(root)).replace('\\', '/')] = ('EN', sig)
     return snap
 
 
 def changed_since(before, after):
-    """['?? new.py', ' M edited.py', '-- back_to_clean.py'] for everything that differs between two snapshots."""
-    out = [f'{after[p][0]} {p}' for p in sorted(after) if after[p] != before.get(p)]
+    """['?? new.py', ' M edited.py', '-- back_to_clean.py'] for everything that differs between two snapshots.
+    Engagement files (engagement_snapshot) show the same way: ?? new, ' M' changed, -- gone."""
+    out = []
+    for p in sorted(after):
+        if after[p] != before.get(p):
+            xy = after[p][0]
+            if xy == 'EN':
+                xy = ' M' if p in before else '??'
+            out.append(f'{xy} {p}')
     return out + [f'-- {p}' for p in sorted(before) if p not in after]
 
 
@@ -1646,6 +1687,7 @@ def main(argv=None):
             res['error'] = ((res.get('error') or '') + ' | NO WEB LOOKUP: the worker searched nothing, so any URL it names '
                             'was not read in this run (recon.py merge marks those CVEs unverified).').strip(' |')
     own, outside = split_scope(changed_since(before, git_snapshot(ROOT)), a.files)
+    res.update({'engagement': live.engagement, 'task_title': lead_task.strip().split('\n', 1)[0][:200]})
     res.update({'role': a.role, 'seconds': int(time.monotonic() - start), 'tried': tried, 'run_file': run_file,
                 'log_file': f'.worker/run-{run_id}.log',
                 'model': w['m'], 'family': family(w['m']), 'after': a.after,

@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -77,6 +78,19 @@ class Yaml(unittest.TestCase):
                   'crlf\r\nline', 'plain\nblock\n', 'no\nend']:
             with self.subTest(s=s):
                 self.assertEqual(yamlio.load(yamlio.dump({'e': s, 'l': [s]})), {'e': s, 'l': [s]})
+
+    def test_write_is_atomic_and_versioned(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t, 'h.yaml')
+            yamlio.write(p, {'a': 1}, expect=None)                     # new file: expect "doesn't exist"
+            with self.assertRaises(yamlio.Changed):
+                yamlio.write(p, {'a': 2}, expect=None)                 # it exists now
+            sig = yamlio.signature(p)
+            yamlio.write(p, {'a': 3}, expect=sig)
+            with self.assertRaises(yamlio.Changed):
+                yamlio.write(p, {'a': 4}, expect=sig)                  # stale version
+            self.assertEqual(yamlio.read(p), {'a': 3})
+            self.assertEqual([x.name for x in Path(t).iterdir()], ['h.yaml'])   # no temp files left
 
     def test_hand_edited(self):
         t = '# c\nparallel: 4  # four\nname: my lab\nl: [a, "b, c", 3]\nurl: http://x/y#z\nt:\n  big: 60\nitems:\n- a\n- k: v\n  k2: [1]\n'
@@ -247,7 +261,7 @@ class Pipeline(unittest.TestCase):
                            {'id': 'not-a-cve', 'source': 'x'}],
                   'exploits': [], 'attack_paths': ['ssh user enum'], 'sources': ['https://nvd.nist.gov/'], 'unsure': 'nothing'}
         (self.t / '.worker' / 'run-0123abcd.json').write_text(json.dumps(
-            {'code': 0, 'worker': 'codex gpt-6-astra (high)', 'web_uses': ['{"query": "OpenSSH 7.2p2 CVE"}'], 'response': 'Here it is:\n' + chr(96) * 3 + 'json\n' + json.dumps(result) + '\n' + chr(96) * 3}))
+            {'code': 0, 'engagement': 'lab', 'task_title': '# Research one host (host-01)', 'worker': 'codex gpt-6-astra (high)', 'web_uses': ['{"query": "OpenSSH 7.2p2 CVE"}'], 'response': 'Here it is:\n' + chr(96) * 3 + 'json\n' + json.dumps(result) + '\n' + chr(96) * 3}))
         out = self.run_quiet(recon.cmd_merge, self.eng, self.cfg, 'host-01', '0123abcd')
         self.assertIn('1 CVE(s) kept, 2 dropped (no source)', out)
         h = self.eng.by_label('host-01')
@@ -264,6 +278,56 @@ class Pipeline(unittest.TestCase):
         h = self.eng.by_label('host-01')
         self.assertIn('unverified', h['research']['cves'][0])
         self.assertEqual((h['score']['parts']['kev'], h['score']['total']), (0, 75.2))
+
+    def merge_refused(self, run, *more, force=False):
+        (self.t / '.worker' / 'run-0bad0bad.json').write_text(json.dumps(run))
+        with self.assertRaises(recon.Fail) as e:
+            self.run_quiet(recon.cmd_merge, self.eng, self.cfg, 'host-01', '0bad0bad')
+        for text in more:
+            self.assertIn(text, str(e.exception))
+        return str(e.exception)
+
+    def test_merge_refuses_failed_unmatched_or_malformed_runs(self):
+        self.run_quiet(recon.cmd_discover, self.eng, self.cfg)
+        self.run_quiet(recon.cmd_scan, self.eng, self.cfg, [])
+        self.run_quiet(recon.cmd_research, self.eng, [])
+        good = {'what': 'x', 'used_for': 'y', 'value': 2, 'value_reason': 'z', 'cves': [], 'exploits': [],
+                'attack_paths': [], 'sources': [], 'unsure': ''}
+        base = {'code': 0, 'engagement': 'lab', 'task_title': '# Research one host (host-01)', 'worker': 'w',
+                'web_uses': ['q'], 'response': json.dumps(good)}
+        before = (self.eng.host_file(self.eng.by_label('host-01')['ip'])).read_text()
+        self.merge_refused(dict(base, code=6), 'did not succeed (exit 6)')
+        self.merge_refused(dict(base, task_title='# Research one host (host-02)'), 'researched host-02, not host-01')
+        self.merge_refused(dict(base, engagement='other'), "engagement 'other'")
+        self.merge_refused(dict(base, task_title='Fix the parser'), 'not a host research run')
+        self.merge_refused({k: v for k, v in base.items() if k != 'task_title'}, 'not a host research run')  # no prompt saved
+        self.merge_refused(dict(base, response=json.dumps(dict(good, value='high', cves=None))), 'value', 'cves')
+        self.assertEqual(self.eng.host_file(self.eng.by_label('host-01')['ip']).read_text(), before)   # nothing changed
+        # --force merges anyway, and the record says so
+        (self.t / '.worker' / 'run-0bad0bad.json').write_text(json.dumps(dict(base, code=3)))
+        self.run_quiet(recon.cmd_merge, self.eng, self.cfg, 'host-01', '0bad0bad', True)
+        self.assertIn('exit 3', self.eng.by_label('host-01')['research']['forced'])
+
+    def test_status_writes_nothing(self):
+        self.run_quiet(recon.cmd_discover, self.eng, self.cfg)
+        self.run_quiet(recon.cmd_scan, self.eng, self.cfg, [])
+        files = sorted(self.eng.hosts_dir.rglob('*.yaml'))
+        sig = {f: yamlio.signature(f) for f in files}
+        out = self.run_quiet(recon.cmd_status, self.eng)
+        self.assertIn('host-01', out)
+        self.assertEqual({f: yamlio.signature(f) for f in files}, sig)
+
+    def test_host_edited_meanwhile_is_not_overwritten(self):
+        self.run_quiet(recon.cmd_discover, self.eng, self.cfg)
+        h = self.eng.by_label('host-01')            # read (version remembered)
+        f = self.eng.host_file(h['ip'])
+        time.sleep(0.01)
+        f.write_text(f.read_text() + '# my note\n')   # someone edits it
+        h['status'] = 'scanned'
+        with self.assertRaises(recon.Fail) as e:
+            self.eng.save_host(h)
+        self.assertIn('changed on disk', str(e.exception))
+        self.assertIn('# my note', f.read_text())
 
 
 

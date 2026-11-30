@@ -125,18 +125,35 @@ class Engagement:
     def host_file(self, ip):
         return self.hosts_dir / ip / 'host.yaml'
 
+    def _read(self, f):
+        """A host file, remembering its version, so save_host can refuse to overwrite an edit made meanwhile."""
+        if not hasattr(self, '_seen'):
+            self._seen = {}
+        sig = yamlio.signature(f)
+        h = yamlio.read(f)
+        self._seen[str(f)] = sig
+        return h
+
     def load_host(self, ip):
         f = self.host_file(ip)
-        return yamlio.read(f) if f.exists() else None
+        return self._read(f) if f.exists() else None
 
     def save_host(self, h):
-        yamlio.write(self.host_file(h['ip']), h, HEADER)
+        f = self.host_file(h['ip'])
+        seen = getattr(self, '_seen', {}).get(str(f))
+        try:
+            yamlio.write(f, h, HEADER, expect=seen if seen is not None else (None if not f.exists() else yamlio.signature(f)))
+        except yamlio.Changed:
+            raise Fail(f"{f.relative_to(self.dir)} changed on disk while recon.py was working (an edit?). "
+                       'Nothing was overwritten: run the command again.', 6)
+        self._seen = getattr(self, '_seen', {})
+        self._seen[str(f)] = yamlio.signature(f)
 
     def all_hosts(self):
         out = []
         for f in sorted(self.hosts_dir.glob('*/host.yaml')):
             try:
-                out.append(yamlio.read(f))
+                out.append(self._read(f))
             except ValueError as e:
                 print(f'warning: {f} unreadable ({e}); skipped', file=sys.stderr)
         return out
@@ -353,14 +370,19 @@ def short_services(h, n=99):
     return out + ([f'+{more} more'] if more > 0 else [])
 
 
-def rescore(eng, cfg=None, out_of_scope=()):
+def rescore(eng, cfg=None, out_of_scope=(), save=True):
+    """Score every host, best first. save=False: only compute (status, research): nothing on disk changes, so
+    looking at the status never races with someone editing a host file."""
     cfg = cfg or config()
     hosts = eng.all_hosts()
     for h in hosts:
         h['score'] = score_host(h, cfg)
         h['tier'] = tier(h['score']['total'], cfg)
-        eng.save_host(h)
+        if save:
+            eng.save_host(h)
     hosts.sort(key=lambda h: -h['score']['total'])
+    if not save:
+        return hosts
     old = yamlio.read(eng.hosts_dir / 'index.yaml') if (eng.hosts_dir / 'index.yaml').exists() else {}
     oos = sorted(set(old.get('out_of_scope') or []) | set(out_of_scope))
     index = {'engagement': eng.name, 'updated': now(),
@@ -459,8 +481,8 @@ def cmd_import(eng, cfg, path):
           + (f', {len(outs)} OUT OF SCOPE (ignored): {", ".join(outs[:10])}' if outs else ''))
 
 
-def cmd_status(eng):
-    hosts = rescore(eng)
+def cmd_status(eng, save=False):
+    hosts = rescore(eng, save=save)
     if not hosts:
         print('no hosts yet: python agent/recon.py discover')
         return
@@ -551,7 +573,7 @@ def research_task(h, nets=()):
 
 
 def cmd_research(eng, labels):
-    hosts = rescore(eng)
+    hosts = rescore(eng, save=False)
     todo = [h for h in hosts if (h['label'] in labels or h['ip'] in labels)] if labels else \
         [h for h in hosts if h.get('status') == 'scanned']
     if not todo:
@@ -580,16 +602,54 @@ def extract_json(text):
     raise Fail('the worker result is not the research JSON (see its run file).', 6)
 
 
-def cmd_merge(eng, cfg, label, run):
+RESEARCH_FIELDS = {'what': str, 'used_for': str, 'value': int, 'value_reason': str, 'cves': list, 'exploits': list,
+                   'attack_paths': list, 'sources': list, 'unsure': str}
+
+
+def check_research(data):
+    """The worker's answer has the shape of agent/schemas/host-research.json (fields and types); else Fail."""
+    bad = [k for k, t in RESEARCH_FIELDS.items() if not isinstance(data.get(k), t) or (t is int and isinstance(data.get(k), bool))]
+    if bad:
+        raise Fail('the worker result does not match agent/schemas/host-research.json (missing or wrong type: '
+                   + ', '.join(bad) + '). Nothing was merged; run the research again.', 6)
+
+
+def run_provenance(res, run_id, eng, h):
+    """Which engagement and host a research run was about -> [problems] ('' list = it matches)."""
+    problems = []
+    run_eng = res.get('engagement')
+    if run_eng and run_eng != 'unassigned' and run_eng != eng.name:
+        problems.append(f"it ran for engagement '{run_eng}', not '{eng.name}'")
+    title = res.get('task_title')
+    if title is None:   # a run from before delegate.py recorded it: read its saved prompt
+        prompt = ROOT / '.worker' / f'run-{run_id}.prompt.md'
+        title = prompt.read_text(encoding='utf-8', errors='replace') if prompt.exists() else ''
+    m = re.search(r'# Research one host \(([^)\n]+)\)', title or '')
+    if not m:
+        problems.append("it is not a host research run (its task isn't 'Research one host')")
+    elif m.group(1) != h['label']:
+        problems.append(f"it researched {m.group(1)}, not {h['label']}")
+    return problems
+
+
+def cmd_merge(eng, cfg, label, run, force=False):
     h = eng.by_label(label)
     m = re.fullmatch(r'(?:.*[\\/])?(?:run-)?([0-9a-f]{8})(?:\.json)?', run.strip())
     f = ROOT / '.worker' / f'run-{m.group(1)}.json' if m else Path(run)
     if not f.exists():
         raise Fail(f"{run}: no such run in .worker/ (give the id from the 'saved:' line).", 2)
     res = json.loads(f.read_text(encoding='utf-8'))
-    if res.get('code') not in (0, None):
-        print(f"merge: warning: that run ended with exit {res.get('code')}", file=sys.stderr)
+    problems = []
+    if res.get('code') != 0:
+        problems.append(f"the run did not succeed (exit {res.get('code')})")
+    problems += run_provenance(res, f.stem[4:], eng, h)
+    if problems and not force:
+        raise Fail(f"merge refused: {'; '.join(problems)}. Nothing was merged. Run the research for {h['label']} "
+                   'again, or add --force if you checked the result yourself.', 6)
+    for p in problems:
+        print(f'merge: --force: {p}', file=sys.stderr)
     data = extract_json(res.get('response'))
+    check_research(data)
     cves, dropped = [], []
     for c in data.get('cves') or []:
         if not isinstance(c, dict) or not CVE.fullmatch(str(c.get('id') or '')):
@@ -615,6 +675,8 @@ def cmd_merge(eng, cfg, label, run):
                      'attack_paths': [str(x) for x in data.get('attack_paths') or []][:4],
                      'sources': [str(x) for x in data.get('sources') or []], 'unsure': str(data.get('unsure') or ''),
                      'by': f"{res.get('worker')} (run {f.stem[4:]})", 'at': now(), 'dropped_no_source': dropped}
+    if problems:
+        h['research']['forced'] = '; '.join(problems)   # merged by hand over these warnings: visible in the record
     h['status'] = 'researched'
     eng.save_host(h)
     hosts = rescore(eng, cfg)
@@ -629,6 +691,7 @@ def main(argv=None):
     ap.add_argument('command', choices=('discover', 'scan', 'all', 'import', 'status', 'research', 'merge', 'score'))
     ap.add_argument('args', nargs='*')
     ap.add_argument('--engagement', help='engagement folder name (default: the one authorised engagement)')
+    ap.add_argument('--force', action='store_true', help='merge: accept a failed or unmatched run (you checked it)')
     ap.add_argument('--stealth', help='normal | quiet | sneaky | paranoid: how loud the scans are (default: recon.yaml stealth)')
     a = ap.parse_args(argv)
     eng = Engagement(a.engagement)
@@ -640,19 +703,21 @@ def main(argv=None):
     elif a.command == 'all':
         cmd_discover(eng, cfg)
         cmd_scan(eng, cfg, [])
-        cmd_status(eng)
+        cmd_status(eng)   # scan already saved the scores
     elif a.command == 'import':
         if len(a.args) != 1:
             raise Fail('import FILE.xml', 2)
         cmd_import(eng, cfg, a.args[0])
-    elif a.command in ('status', 'score'):
+    elif a.command == 'status':   # read only
         cmd_status(eng)
+    elif a.command == 'score':    # recompute and write the scores and index.yaml (after editing recon.yaml)
+        cmd_status(eng, save=True)
     elif a.command == 'research':
         cmd_research(eng, a.args)
     elif a.command == 'merge':
         if len(a.args) != 2:
             raise Fail('merge LABEL RUN_ID', 2)
-        cmd_merge(eng, cfg, *a.args)
+        cmd_merge(eng, cfg, *a.args, force=a.force)
     return 0
 
 

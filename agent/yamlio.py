@@ -273,10 +273,45 @@ def read(path):
     return load(Path(path).read_text(encoding='utf-8-sig'))
 
 
-def write(path, data, header=''):
+class Changed(Exception):
+    """write(expect=...): the file is not the version that was read."""
+
+
+def signature(path):
+    """A file's version: (size, mtime_ns, inode), None when it doesn't exist."""
+    import os
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_size, st.st_mtime_ns, st.st_ino)
+
+
+def write(path, data, header='', expect=False):
+    """Write YAML in one step (a unique temp file, then a rename: never half-written, two writers never share a
+    temp file). expect: the signature() the caller read (None = must not exist yet); raises Changed if the file is
+    no longer that version. False = no check."""
+    import os
+    import tempfile
     from pathlib import Path
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + '.tmp')
-    tmp.write_text(dump(data, header), encoding='utf-8')
-    tmp.replace(p)   # never a half-written file
+    text = dump(data, header)
+    if expect is not False and signature(p) != expect:
+        raise Changed(str(p))
+    fd, tmp = tempfile.mkstemp(prefix='.' + p.name + '.', suffix='.tmp', dir=str(p.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        if p.exists():   # keep the old file's permissions; a new file stays owner-only (mkstemp: 0600)
+            try:
+                os.chmod(tmp, os.stat(p).st_mode & 0o7777)
+            except OSError:
+                pass
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise

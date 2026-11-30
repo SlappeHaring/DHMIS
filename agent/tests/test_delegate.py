@@ -554,6 +554,31 @@ AUTH_SCOPE = ('# SCOPE\n**Status:** authorised\n- I confirm I own these targets:
               '## In scope (ONLY these)\n- `10.10.10.0/24` — lab\n## Out of scope\n- everything else\n')
 
 
+class EngagementChanges(unittest.TestCase):
+    """Engagement folders are git-ignored on purpose; a worker's edit to a finding must still be reported."""
+
+    def test_ignored_engagement_files_are_reported(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as t:
+            subprocess.run(['git', 'init', '-q', t], check=True)
+            Path(t, '.gitignore').write_text('/engagements/*\n!/engagements/_TEMPLATE/\n')
+            f = Path(t, 'engagements', 'lab', 'findings', 'f1.md')
+            f.parent.mkdir(parents=True)
+            f.write_text('one')
+            Path(t, 'engagements', 'lab', 'report', 'old.md').parent.mkdir(parents=True)
+            Path(t, 'engagements', 'lab', 'report', 'old.md').write_text('old')
+            before = d.git_snapshot(t)
+            self.assertEqual(d.changed_since(before, d.git_snapshot(t)), [])
+            f.write_text('two')
+            Path(t, 'engagements', 'lab', 'report', 'r.md').write_text('new report')
+            Path(t, 'engagements', 'lab', 'report', 'old.md').unlink()
+            changes = d.changed_since(before, d.git_snapshot(t))
+            self.assertEqual(changes, [' M engagements/lab/findings/f1.md', '?? engagements/lab/report/r.md',
+                                       '-- engagements/lab/report/old.md'])
+            own, outside = d.split_scope(changes, ['engagements/lab/findings/*'])
+            self.assertEqual(own, [' M engagements/lab/findings/f1.md'])
+
+
 class ExecutorGate(unittest.TestCase):
     """delegate.py itself refuses an executor run outside an authorised scope, however it is started (the shell
     hook only sees --role executor; a role with another name and base: executor must be stopped too)."""
