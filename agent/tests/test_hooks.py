@@ -181,6 +181,35 @@ class SessionStart(Base):
         self.assertNotIn('10.10', out)
 
 
+class TemplateLevel(Base):
+    """The level as people actually fill it in: the shipped template, placeholder replaced by `2` (backticks kept)."""
+
+    def filled(self, level_text):
+        t = TEMPLATE_SCOPE.replace('NOT AUTHORISED YET', 'authorised')
+        t = t.replace('**(yes / no)** — `no`', '**(yes / no)** — `yes`')
+        t = t.replace('`<1 recon / 2 scan / 3 exploit / 4 god-mode>`', level_text)
+        self.assertNotEqual(t, TEMPLATE_SCOPE)
+        return t
+
+    def test_backticked_level_from_template(self):
+        for lvl in (1, 2, 3, 4):
+            with self.subTest(lvl=lvl):
+                self.engagement('lab', self.filled(f'`{lvl}`'))
+                self.assertTrue(_scope.authorised(self.filled(f'`{lvl}`')))
+                self.assertEqual(_scope.level(self.tmp), lvl)
+
+    def test_plain_and_bold_level(self):
+        for txt in ('3', '**3**', '`3 exploit`'):
+            with self.subTest(txt=txt):
+                self.engagement('lab', self.filled(txt))
+                self.assertEqual(_scope.level(self.tmp), 3)
+
+    def test_placeholder_left_in_is_level_1(self):
+        t = TEMPLATE_SCOPE.replace('NOT AUTHORISED YET', 'authorised').replace('**(yes / no)** — `no`', '**(yes / no)** — `yes`')
+        self.engagement('lab', t)
+        self.assertEqual(_scope.level(self.tmp), 1)
+
+
 class Levels(Base):
     """The level gates the workers only: the Lead (Claude) may run every command itself, at any level."""
 

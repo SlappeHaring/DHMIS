@@ -303,7 +303,8 @@ def level(root):
     for e in engagements(root):
         body = read(e / 'SCOPE.md')
         if authorised(body):
-            m = re.search(r'^\s*[-*]*\s*\**level\b\**\s*[:\-—]\s*`?\**\s*([1-4])', body, re.I | re.M)
+            # '- **Level:** `2`' (the template), '- **Level:** 2', 'Level: **2**', '**Level**: `2`' ...
+            m = re.search(r'^\s*[-*]*\s*\**level\b\**\s*[:\-—]\**[`*\s]*([1-4])', body, re.I | re.M)
             return int(m.group(1)) if m else 1
     return 1
 

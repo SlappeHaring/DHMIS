@@ -538,21 +538,32 @@ def _run(cmd, *, shell=False, stdin_bytes=None, env=None, timeout=None, watch=No
                             stderr=subprocess.STDOUT if keep_stderr else subprocess.DEVNULL, env=env, cwd=str(ROOT), **kw)
     start = time.monotonic()
     why, pending = None, b''
-    while True:
-        try:
-            proc.wait(timeout=0.5 if log else 3)
-            break
-        except subprocess.TimeoutExpired:
-            pass
-        if tail_f:
-            pending = log.feed(pending + tail_f.read())
-        if timeout and time.monotonic() - start >= timeout:
-            why = 'timeout'
-        elif watch and watch():
-            why = 'stopped'
-        if why:
-            kill_tree(proc)
-            break
+    global _CHILD
+    _CHILD = proc   # so a SIGTERM handler can stop it too
+    try:
+        while True:
+            try:
+                proc.wait(timeout=0.5 if log else 3)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if tail_f:
+                pending = log.feed(pending + tail_f.read())
+            if timeout and time.monotonic() - start >= timeout:
+                why = 'timeout'
+            elif watch and watch():
+                why = 'stopped'
+            if why:
+                kill_tree(proc)
+                break
+    except BaseException:   # Ctrl-C (the worker is in its own session, so it never sees it) or any error
+        kill_tree(proc)
+        for f in (tail_f, out_f, in_f):
+            if f:
+                f.close()
+        raise
+    finally:
+        _CHILD = None
     if tail_f:
         log.feed(pending + tail_f.read(), final=True)
         tail_f.close()
@@ -1659,6 +1670,7 @@ def main(argv=None):
     return int(res['code'])
 
 
+_CHILD = None  # the worker process _run is waiting on, if any
 _LIVE = None   # the running Live, so an early exit can still close its dashboard card
 
 
@@ -1671,6 +1683,8 @@ def _watch_run(live):
     atexit.register(lambda: live.close(-1, 'delegate.py exited before the run finished'))
     if hasattr(signal, 'SIGTERM'):
         def on_term(signum, frame):
+            if _CHILD is not None:
+                kill_tree(_CHILD)   # it runs in its own session: SIGTERM to us never reaches it
             live.close(-1, 'stopped (SIGTERM) before the run finished')
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGTERM)

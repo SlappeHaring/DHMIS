@@ -575,6 +575,47 @@ class Processes(unittest.TestCase):
         _, why = d.run_tool([sys.executable, '-c', 'import time; time.sleep(30)'], watch=lambda: True)
         self.assertEqual(why, 'stopped')
 
+    def test_interrupt_kills_the_worker(self):
+        # The worker runs in its own session, so Ctrl-C / an error in the dispatcher must stop it explicitly.
+        import signal
+        with tempfile.TemporaryDirectory() as t:
+            pidf = Path(t, 'pid')
+            code = f'import os, time; open({str(pidf)!r}, "w").write(str(os.getpid())); time.sleep(60)'
+
+            def watch():
+                if pidf.exists() and pidf.read_text():
+                    raise KeyboardInterrupt
+                return False
+            with self.assertRaises(KeyboardInterrupt):
+                d._run([sys.executable, '-c', code], watch=watch, timeout=30)
+            pid = int(pidf.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            self.assertIsNone(d._CHILD)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX signals')
+    def test_sigterm_kills_the_worker(self):
+        import subprocess
+        import signal
+        with tempfile.TemporaryDirectory() as t:
+            pidf = Path(t, 'pid')
+            worker = f'import os, time; open({str(pidf)!r}, "w").write(str(os.getpid())); time.sleep(60)'
+            disp = ('import sys, signal; sys.path.insert(0, ' + repr(str(d.AGENT_DIR)) + '); import delegate as d\n'
+                    'class L:\n    def close(self, *a): pass\n'
+                    'd._watch_run(L())\n'
+                    'd._run([sys.executable, "-c", ' + repr(worker) + '])\n')
+            p = subprocess.Popen([sys.executable, '-c', disp])
+            for _ in range(100):
+                if pidf.exists() and pidf.read_text():
+                    break
+                time.sleep(0.1)
+            pid = int(pidf.read_text())
+            p.send_signal(signal.SIGTERM)
+            p.wait(timeout=20)
+            time.sleep(0.2)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
     def test_missing_tool(self):
         with self.assertRaises(d.Fail) as e:
             d.run_tool(['no-such-tool-xyz'])

@@ -71,6 +71,13 @@ class Yaml(unittest.TestCase):
              'deep': {'a': {'b': [1, [2, 3]]}}, 'cpe:/a:x': 1}
         self.assertEqual(yamlio.load(yamlio.dump(d, 'head\nline')), d)
 
+    def test_roundtrip_exact_evidence_text(self):
+        # Evidence must come back byte for byte: tabs, several final line breaks, leading spaces, blank-ish lines.
+        for s in ['line1\n\tindented\nend\n', 'a\nb\n\n', 'a\nb\n\n\n', '  lead\nx', 'a\n   \nb', '\nstarts\nhere',
+                  'crlf\r\nline', 'plain\nblock\n', 'no\nend']:
+            with self.subTest(s=s):
+                self.assertEqual(yamlio.load(yamlio.dump({'e': s, 'l': [s]})), {'e': s, 'l': [s]})
+
     def test_hand_edited(self):
         t = '# c\nparallel: 4  # four\nname: my lab\nl: [a, "b, c", 3]\nurl: http://x/y#z\nt:\n  big: 60\nitems:\n- a\n- k: v\n  k2: [1]\n'
         self.assertEqual(yamlio.load(t), {'parallel': 4, 'name': 'my lab', 'l': ['a', 'b, c', 3], 'url': 'http://x/y#z',

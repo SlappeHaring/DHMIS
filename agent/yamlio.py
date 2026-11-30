@@ -58,9 +58,18 @@ def _emit(v, indent, out):
         out[-1] += ' ' + _scalar(v)
 
 
+def _block_safe(s):
+    """True when a | block reads back as exactly s. load() turns tabs into spaces, keeps at most one final line
+    break, reads the block's indent from its first line and can't keep a line of only spaces; anything like that
+    is written as a "quoted" string instead (the exact text matters for evidence)."""
+    if '\t' in s or '\r' in s or s.startswith(('\n', ' ')) or s.endswith('\n\n'):
+        return False
+    return not any(line.strip() == '' and line for line in s.split('\n'))
+
+
 def _value(x, indent, out):
     """The value after 'key:' (or '-'): inline for scalars/empty, on the next lines for the rest."""
-    if isinstance(x, str) and '\n' in x.strip('\n'):
+    if isinstance(x, str) and '\n' in x.strip('\n') and _block_safe(x):
         out[-1] += ' |' + ('-' if not x.endswith('\n') else '')
         out.extend(' ' * (indent + 2) + line if line else '' for line in x.rstrip('\n').split('\n'))
     elif isinstance(x, dict) and x:
