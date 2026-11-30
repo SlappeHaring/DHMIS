@@ -549,6 +549,87 @@ class Results(unittest.TestCase):
         bad = d.parse_agy_stream('a\nb\nc\nd\n', 'm1')
         self.assertEqual((bad['code'], bad['error']), (6, 'b c d'))
 
+AUTH_SCOPE = ('# SCOPE\n**Status:** authorised\n- I confirm I own these targets: **(yes / no)** — `yes`\n'
+              '- **Level:** `2`\n- Engagement window: `<start>` to `<end>`\n'
+              '## In scope (ONLY these)\n- `10.10.10.0/24` — lab\n## Out of scope\n- everything else\n')
+
+
+class ExecutorGate(unittest.TestCase):
+    """delegate.py itself refuses an executor run outside an authorised scope, however it is started (the shell
+    hook only sees --role executor; a role with another name and base: executor must be stopped too)."""
+
+    def run_exec(self, scope=AUTH_SCOPE, task='Run nmap -sV on 10.10.10.5 and report open ports.', exec_allow='nmap',
+                 extra=(), files=None):
+        seen = []
+        fake = lambda w, c: seen.append(c.task) or {'worker': d.worker_name(w), 'code': 0, 'conversation_id': 'c',
+                                                     'response': 'done', 'calls': '?', 'denied': [], 'commands': []}
+        old = (d.ROOT, d.AGENT_DIR, dict(d.INVOKE), os.getcwd())
+        with tempfile.TemporaryDirectory() as t, tempfile.TemporaryDirectory() as agent:
+            for sub in ('roles', 'bases'):
+                Path(agent, sub).mkdir()
+            Path(agent, 'roles', 'scanner.md').write_text('---\nbase: executor\nmodels: codex:m1\n---\n', encoding='utf-8')
+            Path(agent, 'bases', 'executor.md').write_text('RULES', encoding='utf-8')
+            Path(t, 'PROJECT.md').write_text(f'```settings\ncheck_one:\nexec_allow: {exec_allow}\n```\n', encoding='utf-8')
+            if scope is not None:
+                Path(t, 'engagements', 'lab').mkdir(parents=True)
+                Path(t, 'engagements', 'lab', 'SCOPE.md').write_text(scope, encoding='utf-8')
+            for name, text in (files or {}).items():
+                Path(t, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(t, name).write_text(text, encoding='utf-8')
+            d.ROOT, d.AGENT_DIR = Path(t), Path(agent)
+            d.INVOKE.update(agy=fake, codex=fake)
+            import contextlib
+            import io
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    d.main(['--role', 'scanner', '--task', task, *extra])
+                mode = os.stat(Path(t, '.worker')).st_mode & 0o777
+                ev = Path(t, '.worker', 'events.jsonl')
+                ev_mode = os.stat(ev).st_mode & 0o777 if ev.exists() else None
+            finally:
+                os.chdir(old[3])
+                d.ROOT, d.AGENT_DIR = old[0], old[1]
+                d.INVOKE.clear()
+                d.INVOKE.update(old[2])
+        return seen, mode, ev_mode
+
+    def refused(self, **kw):
+        with self.assertRaises(d.Fail) as e:
+            self.run_exec(**kw)
+        self.assertEqual(e.exception.code, 4)
+        return str(e.exception)
+
+    def test_authorised_in_scope_runs(self):
+        seen, mode, ev_mode = self.run_exec()
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith(d.AUTH_PREAMBLE))
+        if os.name != 'nt':
+            self.assertEqual(mode, 0o700)     # prompts and raw output: owner only
+            self.assertIn(ev_mode, (0o600, None))
+
+    def test_no_engagement_or_unauthorised(self):
+        self.assertIn('no engagement has an authorised SCOPE.md', self.refused(scope=None))
+        self.assertIn('NOT AUTHORISED', self.refused(scope=AUTH_SCOPE.replace('`yes`', '`no`')))
+
+    def test_out_of_scope_target_in_task(self):
+        self.assertIn('192.168.1.7', self.refused(task='nmap -sV 192.168.1.7'))
+        self.assertIn('evil.example.com', self.refused(task='Fetch http://evil.example.com/x with curl.'))
+
+    def test_prose_is_not_mistaken_for_hosts(self):
+        seen, _, _ = self.run_exec(task='Scan 10.10.10.5, e.g. top ports; save to scans/out.xml and notes.md (i.e. raw).')
+        self.assertEqual(len(seen), 1)
+
+    def test_window_and_level(self):
+        expired = AUTH_SCOPE.replace('`<start>` to `<end>`', '`2020-01-01` to `2020-01-31`')
+        self.assertIn('ended on 2020-01-31', self.refused(scope=expired))
+        self.assertIn("can't be read", self.refused(scope=AUTH_SCOPE.replace('`<start>` to `<end>`', 'next week')))
+        self.assertIn('above this engagement', self.refused(exec_allow='nmap sqlmap'))   # sqlmap is level 3
+
+    def test_task_file_gets_the_include_rules(self):
+        self.refused(task='', extra=['--task-file', '.env'], files={'.env': 'KEY=1'})
+        self.refused(task='', extra=['--task-file', '../outside.md'])
+
+
 class Processes(unittest.TestCase):
     def test_run_tool_output_and_stdin(self):
         out, why = d.run_tool([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read().decode().upper().encode()); '
@@ -860,6 +941,8 @@ class LiveStop(unittest.TestCase):
             Path(agent, 'roles', 'executor.md').write_text('---\nbase: executor\nmodels: codex:m1, agy:gemini-3.8-flash-low\n---\n', encoding='utf-8')
             Path(agent, 'bases', 'executor.md').write_text('RULES', encoding='utf-8')
             Path(t, 'PROJECT.md').write_text('```settings\ncheck_one:\nexec_allow: nmap\n```\n', encoding='utf-8')
+            Path(t, 'engagements', 'lab').mkdir(parents=True)
+            Path(t, 'engagements', 'lab', 'SCOPE.md').write_text(AUTH_SCOPE, encoding='utf-8')
             d.ROOT, d.AGENT_DIR = Path(t), Path(agent)
             seen = []
             d.INVOKE.update(agy=lambda w, c: seen.append(w) or fake(w, c), codex=lambda w, c: seen.append(w) or fake(w, c))

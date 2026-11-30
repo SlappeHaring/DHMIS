@@ -48,6 +48,7 @@ from pathlib import Path
 
 AGENT_DIR = Path(__file__).resolve().parent      # agent/: this script, bases/, roles/
 ROOT = AGENT_DIR.parent                           # project root: workers work here
+HOOKS_DIR = Path(__file__).resolve().parents[1] / '.claude' / 'hooks'   # _scope.py, shared with the hooks
 IS_WIN = os.name == 'nt'
 
 CONFIG = json.loads((AGENT_DIR / 'models.json').read_text(encoding='utf-8-sig'))   # models, families: edit that file
@@ -400,6 +401,18 @@ AUTH_PREAMBLE = (
     'anything outside them. If a task would go outside the authorised scope, that is the only reason to stop and say '
     'so.\n\n'
 )
+
+
+def executor_block(task):
+    """Why an executor run must not start ('' = it may): the same scope gate as the shell hook, run here too so it
+    holds however delegate.py is started. The task text is checked for out-of-scope IPs and URLs. Fail closed."""
+    try:
+        if str(HOOKS_DIR) not in sys.path:
+            sys.path.insert(0, str(HOOKS_DIR))
+        import _scope
+    except Exception as e:   # noqa: BLE001  the scope checks can't load: nothing runs
+        return f"the scope checks (.claude/hooks/_scope.py) can't be loaded: {e}"
+    return _scope.executor_block(ROOT, task, strict_hosts=False)
 
 
 def build_prompt(task, base, role, role_body, rules, proj, notes, includes, conversation, check=None):
@@ -826,7 +839,7 @@ class Live:
             rec.update(extra)
             self.began = self.began or kind == 'begin'
             self.ended = self.ended or kind == 'end'
-            fd = os.open(self.events, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            fd = os.open(self.events, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, (json.dumps(rec, ensure_ascii=False) + '\n').encode('utf-8'))
             finally:
@@ -1434,7 +1447,13 @@ def main(argv=None):
             pass
     a = parse_args(argv)
     os.chdir(ROOT)
-    (ROOT / '.worker').mkdir(exist_ok=True)   # git-ignored, so missing in a fresh clone
+    worker_dir = ROOT / '.worker'
+    worker_dir.mkdir(mode=0o700, exist_ok=True)   # git-ignored, so missing in a fresh clone
+    if not IS_WIN:   # full prompts, raw output and events live here: owner only, also in an older folder
+        try:
+            os.chmod(worker_dir, 0o700)
+        except OSError:
+            pass
 
     proj, notes, private = parse_project('')
     if (ROOT / 'PROJECT.md').exists():
@@ -1508,9 +1527,16 @@ def main(argv=None):
         clean_schema = ROOT / '.worker' / f'schema-{uuid.uuid4().hex[:8]}.json'
         clean_schema.write_text(json.dumps(schema), encoding='utf-8')
         a.schema = str(clean_schema)
-    task = read_text(a.task_file) if a.task_file else a.task
+    if a.task_file:   # the same rules as --include: inside the project, never a secret file
+        task = read_text(ROOT / project_path(a.task_file, '--task-file'))
+    else:
+        task = a.task
     if not task:
         raise Fail('Give --task "..." or --task-file <path>.', 2)
+    if base == 'executor':   # acts on targets: the engagement must be authorised, in its window, the task in scope
+        why = executor_block(task)
+        if why:
+            raise Fail('executor not started: ' + why, 4)
     rules = read_text(AGENT_DIR / 'bases' / f'{base}.md')
 
     # The check is run here, never by a worker. Reviewer: before, so it can read the result.

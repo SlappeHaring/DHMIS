@@ -101,6 +101,9 @@ class Engagement:
         scope = _scope.read(folder / 'SCOPE.md')
         if not _scope.authorised(scope):
             raise Fail(f'{folder.name}: SCOPE.md is NOT AUTHORISED YET. Nothing was scanned.', 4)
+        why = _scope.window_problem(scope)
+        if why:
+            raise Fail(f'{folder.name}: {why}. Nothing was scanned.', 4)
         self.name, self.dir = folder.name, folder
         self.nets, self.names = _scope.parse_targets(scope)
         if not self.nets and not self.names:
@@ -371,15 +374,18 @@ def rescore(eng, cfg=None, out_of_scope=()):
 
 
 # --- Commands -------------------------------------------------------------------------------------
-def warn_level(eng):
+def require_scan_level(eng):
+    """Active scans need level 2 (scan) or higher, and a readable scope policy. Stops before anything runs."""
+    if _scope.LEVELS_ERROR:
+        raise Fail(f"the scope policy agent/scope_levels.json can't be read ({_scope.LEVELS_ERROR}). Nothing was scanned.", 4)
     lvl = _scope.level(eng.root)
     if lvl < 2:
-        print(f'warning: SCOPE.md level is {lvl} (recon = passive only); these scans are active (level 2). '
-              'Ask the user to raise the level first.', file=sys.stderr)
+        raise Fail(f'SCOPE.md level is {lvl} (recon = passive only); these scans are active (level 2). '
+                   'Ask the user to raise the level first. Nothing was scanned.', 4)
 
 
 def cmd_discover(eng, cfg):
-    warn_level(eng)
+    require_scan_level(eng)
     out = eng.dir / 'scans' / f'discover-{stamp()}.xml'
     p = cfg.get('profile') or {}
     argv = fill(cfg['discover'], raw={'timing': p.get('discover_timing', '')}, targets=eng.targets(), out=str(out))
@@ -425,7 +431,7 @@ def cmd_scan(eng, cfg, ips):
     if not ips:
         print('scan: nothing to scan (no hosts with status discovered; give IPs to rescan).')
         return
-    warn_level(eng)
+    require_scan_level(eng)
     if cfg.get('searchsploit', True) and not shutil.which('searchsploit'):
         print('scan: searchsploit not installed: Exploit-DB lookups skipped (apt install exploitdb).')
     par = max(1, int(cfg.get('parallel') or 4))

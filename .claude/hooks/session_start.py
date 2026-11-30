@@ -27,7 +27,12 @@ elif state == 'unauthorised':
     facts.append('Engagement(s) ' + ', '.join(names) + ': SCOPE.md is NOT AUTHORISED YET. Run nothing and dispatch no executor task; ask the user to fill it in.')
 elif state == 'ambiguous':
     facts.append('Several engagements exist (' + ', '.join(names) + '): confirm the active one with the user before anything runs.')
+if _scope.LEVELS_ERROR:
+    facts.append('The scope policy agent/scope_levels.json can\'t be read (' + _scope.LEVELS_ERROR + '): every gated tool is refused until it is fixed.')
 if state == 'ok':
+    why = _scope.window_problem(_scope.read(root / 'engagements' / names[0] / 'SCOPE.md'))
+    if why:
+        facts.append('Engagement ' + names[0] + ': ' + why + '. No executor task or scan runs; the user updates SCOPE.md.')
     lvl = _scope.level(root)
     facts.append('Engagement ' + names[0] + ' is at level ' + str(lvl) + ' (' + _scope.level_name(lvl) + ').')
 for n in names if state in ('ok', 'ambiguous') else []:

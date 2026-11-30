@@ -175,8 +175,16 @@ but inside `SCOPE.md`):
 | Codex | Your ChatGPT plan | The plan's Codex limits (shared with your own Codex use) |
 | HexStrike | Free | Runs on the Kali VM |
 
-- **Privacy:** `private: yes` stays on (only agy, Codex and Claude workers). Workers never get `.env`, keys or
-  credentials. Nothing leaves the VM.
+- **Privacy, what leaves the VM:** the tools and scans run on the VM, but every worker task is sent to that
+  worker's model provider: agy to **Google** (also for the Claude and gpt-oss models it offers), Codex to
+  **OpenAI**, Claude workers and the Lead to **Anthropic**. A task holds what you wrote in it, the project notes
+  from `PROJECT.md`, and every file given with `--include`. Researcher workers also send web searches (never a
+  target or engagement name: `delegate.py` stops them) to the search engine their tool uses. Scan output, loot and
+  findings only reach a provider when you put them in a task or include them.
+- **What stays, and where:** `.worker/` keeps every full prompt, raw worker output and the dashboard's event log
+  (owner-only, `chmod 700`; git-ignored). Delete `.worker/run-*` and `.worker/events.jsonl` to remove an
+  engagement's history. `private: yes` stays on (only agy, Codex and Claude workers). Workers never get `.env`,
+  keys or credentials, and `--task-file` / `--include` refuse those files.
 
 ## The files
 

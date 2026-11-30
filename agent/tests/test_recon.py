@@ -202,6 +202,17 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(e.exception.code, 4)
         self.assertFalse((self.fx / 'calls.jsonl').exists())                  # nothing ran
 
+    def test_level_1_and_expired_window_scan_nothing(self):
+        (self.t / 'engagements' / 'lab' / 'SCOPE.md').write_text(SCOPE.replace('**Level:** 2', '**Level:** 1'))
+        with self.assertRaises(recon.Fail) as e:
+            recon.require_scan_level(recon.Engagement('lab', root=self.t))
+        self.assertEqual(e.exception.code, 4)
+        (self.t / 'engagements' / 'lab' / 'SCOPE.md').write_text(
+            SCOPE.replace('## In scope', '- Engagement window: 2020-01-01 to 2020-01-02\n## In scope'))
+        with self.assertRaises(recon.Fail) as e:
+            recon.Engagement('lab', root=self.t)
+        self.assertIn('ended', str(e.exception))
+
     def test_unauthorised_and_missing_tool(self):
         (self.t / 'engagements' / 'lab' / 'SCOPE.md').write_text(SCOPE.replace('yes' + chr(96), 'no' + chr(96)))
         with self.assertRaises(recon.Fail) as e:
