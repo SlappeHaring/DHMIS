@@ -1,6 +1,6 @@
 // The Files panel: every file in engagements/<tab>/, and a plain editor for the text ones.
 // Saving sends a hash of what you started from: if Claude (or anyone) changed the file meanwhile, you get to choose.
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 const api = (tab) => '/api/file/' + encodeURIComponent(tab)
 const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'
@@ -27,7 +27,13 @@ function Tree({ node, depth, open, toggle, current, pick }) {
     <div key={n.path}>
       <div className={'tree-row' + (n.path === current ? ' active' : '') + (n.kind === 'link' ? ' muted' : '')}
         style={{ paddingLeft: 6 + depth * 14 }}
+        role="treeitem" tabIndex={n.kind === 'link' ? -1 : 0}
+        aria-expanded={n.kind === 'dir' ? open.has(n.path) : undefined} aria-selected={n.path === current}
         onClick={() => n.kind === 'dir' ? toggle(n.path) : n.kind === 'file' && pick(n.path)}
+        onKeyDown={e => {   // keyboard: Enter / Space open a file or a folder, arrows open and close folders
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); n.kind === 'dir' ? toggle(n.path) : n.kind === 'file' && pick(n.path) }
+          if (n.kind === 'dir' && ((e.key === 'ArrowRight' && !open.has(n.path)) || (e.key === 'ArrowLeft' && open.has(n.path)))) { e.preventDefault(); toggle(n.path) }
+        }}
         title={n.kind === 'link' ? 'symlink: not opened' : n.path}>
         <span className="tree-icon">{n.kind === 'dir' ? (open.has(n.path) ? '▾' : '▸') : n.kind === 'link' ? '↪' : '·'}</span>
         <span className="tree-name">{n.name}</span>
@@ -47,12 +53,23 @@ export default function Files({ tab, close, setDirty }) {
   const [text, setText] = useState('')
   const [status, setStatus] = useState('')
   const [conflict, setConflict] = useState(null)
+  const [listErr, setListErr] = useState('')
   const dirty = doc?.editable && text !== doc.text
+  // The latest values, for answers that arrive later: a reply is only used if it is still about the open file
+  // and nothing was typed since it was asked for.
+  const live = useRef({})
+  live.current = { path, doc, text, dirty }
+  const pickSeq = useRef(0)
+  const escaped = useRef(false)
   useEffect(() => { setDirty(!!dirty) }, [dirty, setDirty])
   useEffect(() => () => setDirty(false), [setDirty])
 
   const loadList = useCallback(() =>
-    fetch('/api/files/' + encodeURIComponent(tab)).then(r => r.json()).then(j => { setFiles(j.files || []); setCut(!!j.cut) }).catch(() => {}), [tab])
+    fetch('/api/files/' + encodeURIComponent(tab)).then(async r => {
+      const j = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(j.error || r.statusText)
+      setFiles(j.files || []); setCut(!!j.cut); setListErr('')
+    }).catch(e => setListErr(e.message || 'could not list the folder')), [tab])
   useEffect(() => { loadList(); const t = setInterval(loadList, 4000); return () => clearInterval(t) }, [loadList])
 
   const read = (p) => fetch(api(tab) + '?path=' + encodeURIComponent(p)).then(async r => {
@@ -67,23 +84,29 @@ export default function Files({ tab, close, setDirty }) {
     if (p === path) return
     if (dirty && !confirm('You have unsaved changes in ' + path + '. Throw them away?')) return
     setStatus('loading…'); setConflict(null)
-    read(p).then(j => { setPath(p); setDoc(j); setText(j.text ?? ''); setStatus('') })
-      .catch(e => setStatus('could not open: ' + e.message))
+    const mine = ++pickSeq.current   // a slow answer for a file picked earlier must not replace this one
+    read(p).then(j => { if (mine !== pickSeq.current) return; setPath(p); setDoc(j); setText(j.text ?? ''); setStatus('') })
+      .catch(e => { if (mine === pickSeq.current) setStatus('could not open: ' + e.message) })
   }
 
   // Changed on disk while open (Claude writing a finding, say): reload it if you haven't typed anything.
   useEffect(() => {
     if (!path || doc?.isNew) return
+    const asked = path
     const t = setInterval(() => {
-      read(path).then(j => {
-        if (j.hash === doc?.hash) return
-        if (!dirty) { setDoc(j); setText(j.text ?? ''); setStatus('reloaded: changed on disk') }
-        else setStatus('⚠ changed on disk too: saving will ask what to do')
-      }).catch(() => setStatus('⚠ file is gone from disk'))
+      const before = live.current   // what the editor held when this check was sent
+      read(asked).then(j => {
+        const now = live.current
+        if (now.path !== asked || now.doc !== before.doc) return   // another file, or saved/reloaded meanwhile
+        if (j.hash === now.doc?.hash) return
+        // Typed anything since the check was sent (or before it)? Never replace the text: just warn.
+        if (now.dirty || now.text !== before.text) setStatus('⚠ changed on disk too: saving will ask what to do')
+        else { setDoc(j); setText(j.text ?? ''); setStatus('reloaded: changed on disk') }
+      }).catch(() => { if (live.current.path === asked) setStatus('⚠ file is gone from disk (or unreadable)') })
     }, 3000)
     return () => clearInterval(t)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, doc, dirty, tab])
+  }, [path, doc?.hash, doc?.isNew, tab])
 
   const save = async (force = false) => {
     if (!doc?.editable) return
@@ -123,8 +146,11 @@ export default function Files({ tab, close, setDirty }) {
       </div>
       <div className="files-body">
         <div className="files-tree">
-          {files.length === 0 && <div className="muted" style={{ padding: 10 }}>Empty folder.</div>}
+          {listErr ? <div className="muted" style={{ padding: 10 }}>⚠ Can't list the folder: {listErr}</div>
+            : files.length === 0 && <div className="muted" style={{ padding: 10 }}>Empty folder.</div>}
+          <div role="tree" aria-label={'files in ' + tab}>
           <Tree node={tree} depth={0} open={open} toggle={toggle} current={path} pick={pick} />
+          </div>
           {cut && <div className="muted small" style={{ padding: 8 }}>Only the first 5000 entries are listed.</div>}
         </div>
         <div className="files-edit">
@@ -149,9 +175,13 @@ export default function Files({ tab, close, setDirty }) {
             )}
             {doc && !doc.editable ? <div className="muted" style={{ padding: 16 }}>Can't edit here: {doc.why} ({fmtSize(doc.size)}).</div> :
               <textarea className="editor" value={text} spellCheck={false} onChange={e => setText(e.target.value)}
+                aria-label={'edit ' + path} title="Tab indents. To leave the editor with the keyboard: Esc, then Tab."
                 onKeyDown={e => {
                   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save() }
-                  if (e.key === 'Tab' && !e.shiftKey) {   // Tab indents instead of leaving the editor
+                  if (e.key === 'Escape') { escaped.current = true; return }
+                  const leave = escaped.current
+                  escaped.current = false
+                  if (e.key === 'Tab' && !e.shiftKey && !leave) {   // Tab indents; after Esc it moves on as usual
                     e.preventDefault(); const t = e.currentTarget, s = t.selectionStart
                     t.setRangeText('  ', s, t.selectionEnd, 'end'); setText(t.value)
                   }

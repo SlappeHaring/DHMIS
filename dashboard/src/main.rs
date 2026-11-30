@@ -37,6 +37,8 @@ use tokio::sync::broadcast;
 const GENERAL: &str = "general";
 const SCROLLBACK: usize = 2 * 1024 * 1024; // bytes of terminal output kept per tab, replayed on connect
 const EVENT_HISTORY: usize = 50_000; // event lines kept in memory, replayed on connect
+const EVENT_HISTORY_BYTES: usize = 32 * 1024 * 1024; // ... and at most this many bytes of them
+const EVENT_TAIL_START: u64 = 64 * 1024 * 1024; // at startup, read only the end of a big events file
 
 #[derive(RustEmbed)]
 #[folder = "web/dist/"]
@@ -73,8 +75,43 @@ struct AppState {
     root: PathBuf,
     cmd: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    events_tx: broadcast::Sender<String>,
-    events: Mutex<VecDeque<String>>,
+    events_tx: broadcast::Sender<(u64, String)>,
+    /// (sequence number, line with "seq" added): every client skips what it has seen and asks for gaps again.
+    events: Mutex<EventLog>,
+}
+
+#[derive(Default)]
+struct EventLog {
+    lines: VecDeque<(u64, String)>,
+    bytes: usize,
+    next: u64,
+}
+
+impl EventLog {
+    /// Add one JSON object line; returns it numbered. None for a line that isn't a JSON object.
+    fn push(&mut self, line: &str) -> Option<(u64, String)> {
+        let body = line.trim().strip_prefix('{')?;
+        self.next += 1;
+        let seq = self.next;
+        let numbered = if body.trim_start().starts_with('}') {
+            format!("{{\"seq\":{seq}}}")
+        } else {
+            format!("{{\"seq\":{seq},{body}")
+        };
+        self.bytes += numbered.len();
+        self.lines.push_back((seq, numbered.clone()));
+        while self.lines.len() > EVENT_HISTORY || (self.bytes > EVENT_HISTORY_BYTES && self.lines.len() > 1) {
+            if let Some((_, old)) = self.lines.pop_front() {
+                self.bytes -= old.len();
+            }
+        }
+        Some((seq, numbered))
+    }
+
+    /// Every kept line after seq.
+    fn after(&self, seq: u64) -> Vec<(u64, String)> {
+        self.lines.iter().filter(|(s, _)| *s > seq).cloned().collect()
+    }
 }
 
 type Shared = Arc<AppState>;
@@ -95,7 +132,7 @@ async fn main() {
         cmd: args.cmd.clone(),
         sessions: Mutex::new(HashMap::new()),
         events_tx,
-        events: Mutex::new(VecDeque::new()),
+        events: Mutex::new(EventLog::default()),
     });
     {
         let st = state.clone();
@@ -201,7 +238,8 @@ fn engagements(root: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(root.join("engagements"))
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .filter(|e| e.path().is_dir())
+                // a real folder only: a symlinked engagement could point anywhere on the machine
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
                 .filter_map(|e| e.file_name().into_string().ok())
                 .filter(|n| !n.starts_with('_') && !n.starts_with('.'))
                 .collect()
@@ -453,9 +491,18 @@ fn tail_events(st: Shared) {
     let path = st.root.join(".worker").join("events.jsonl");
     let mut offset: u64 = 0;
     let mut rest = String::new();
+    let mut first = true;
+    let mut skip_partial = false;
     loop {
         if let Ok(mut f) = std::fs::File::open(&path) {
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if first {
+                first = false;
+                if len > EVENT_TAIL_START {
+                    offset = len - EVENT_TAIL_START; // a huge old log: only its end matters for the page
+                    skip_partial = true;
+                }
+            }
             if len < offset {
                 offset = 0; // the file was cleared: start again
                 rest.clear();
@@ -467,16 +514,18 @@ fn tail_events(st: Shared) {
                     rest.push_str(&String::from_utf8_lossy(&buf));
                     while let Some(i) = rest.find('\n') {
                         let line: String = rest.drain(..=i).collect();
+                        if skip_partial {
+                            skip_partial = false; // started mid-file: the first piece is half a line
+                            continue;
+                        }
                         let line = line.trim();
-                        if line.is_empty() || serde_json::from_str::<serde_json::Value>(line).is_err() {
+                        if line.is_empty() || !matches!(serde_json::from_str::<serde_json::Value>(line), Ok(serde_json::Value::Object(_))) {
                             continue; // half-written or broken line: skip it
                         }
-                        let mut h = st.events.lock().unwrap();
-                        h.push_back(line.to_string());
-                        while h.len() > EVENT_HISTORY {
-                            h.pop_front();
+                        let numbered = st.events.lock().unwrap().push(line);
+                        if let Some(ev) = numbered {
+                            let _ = st.events_tx.send(ev);
                         }
-                        let _ = st.events_tx.send(line.to_string());
                     }
                 }
             }
@@ -490,18 +539,34 @@ async fn ws_events(ws: WebSocketUpgrade, State(st): State<Shared>) -> Response {
 }
 
 async fn events_socket(mut socket: WebSocket, st: Shared) {
+    // Subscribe first, then send the history: nothing falls in between. Every line carries its "seq", and
+    // `last` skips what was already sent; if this client falls behind (Lagged), the gap comes from the history.
     let mut rx = st.events_tx.subscribe();
-    let history: Vec<String> = st.events.lock().unwrap().iter().cloned().collect();
+    let mut last = 0u64;
+    let history = st.events.lock().unwrap().after(0);
     for chunk in history.chunks(500) {
-        if socket.send(Message::Text(chunk.join("\n").into())).await.is_err() {
+        last = chunk.last().map(|(s, _)| *s).unwrap_or(last);
+        let text: Vec<&str> = chunk.iter().map(|(_, l)| l.as_str()).collect();
+        if socket.send(Message::Text(text.join("\n").into())).await.is_err() {
             return;
         }
     }
     loop {
         tokio::select! {
             ev = rx.recv() => match ev {
-                Ok(line) => if socket.send(Message::Text(line.into())).await.is_err() { return; },
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok((seq, line)) => {
+                    if seq <= last { continue; }
+                    last = seq;
+                    if socket.send(Message::Text(line.into())).await.is_err() { return; }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let missed = st.events.lock().unwrap().after(last);
+                    for chunk in missed.chunks(500) {
+                        last = chunk.last().map(|(s, _)| *s).unwrap_or(last);
+                        let text: Vec<&str> = chunk.iter().map(|(_, l)| l.as_str()).collect();
+                        if socket.send(Message::Text(text.join("\n").into())).await.is_err() { return; }
+                    }
+                }
                 Err(_) => return,
             },
             msg = socket.recv() => match msg {
@@ -750,6 +815,33 @@ mod tests {
             .collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(wins.iter().filter(|w| **w).count(), 1);
         assert!(leftovers(&d).is_empty());
+    }
+
+    #[test]
+    fn event_log_numbers_and_bounds() {
+        let mut log = EventLog::default();
+        assert_eq!(log.push(r#"{"kind":"begin"}"#).unwrap(), (1, r#"{"seq":1,"kind":"begin"}"#.to_string()));
+        assert_eq!(log.push("{}").unwrap().1, r#"{"seq":2}"#);
+        assert!(log.push("not json").is_none());
+        assert_eq!(log.after(1).len(), 1);
+        let big = format!(r#"{{"text":"{}"}}"#, "x".repeat(1024 * 1024));
+        for _ in 0..40 {
+            log.push(&big);
+        }
+        assert!(log.bytes <= EVENT_HISTORY_BYTES);
+        assert_eq!(log.next, 42); // numbers keep counting after old lines are dropped
+        assert_eq!(log.lines.back().unwrap().0, 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_engagements_are_not_tabs() {
+        let d = tmpdir("links");
+        std::fs::create_dir_all(d.join("engagements").join("real")).unwrap();
+        std::fs::create_dir_all(d.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("engagements").join("linked")).unwrap();
+        assert_eq!(engagements(&d), vec!["real".to_string()]);
+        assert!(eng_dir(&d, "linked").is_none());
     }
 
     #[test]

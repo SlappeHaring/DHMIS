@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # to create the release and upload the files
+  contents: read    # the builds only read; the release job below gets write
 
 jobs:
   build:
@@ -61,6 +61,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to create the release and upload the files
     steps:
       - uses: actions/download-artifact@v8
         with:

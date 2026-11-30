@@ -16,9 +16,13 @@ export function useRuns() {
   const [connected, setConnected] = useState(false)
 
   useEffect(() => {
-    let ws, timer, frame = 0, dead = false
+    let ws, timer, frame = 0, dead = false, lastSeq = 0
     const bump = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; setVersion(v => v + 1) }) }
     const add = (e) => {
+      if (e.seq) {   // numbered by the server: never apply the same event twice
+        if (e.seq <= lastSeq) return
+        lastSeq = e.seq
+      }
       let r = runs.current.get(e.run)
       if (!r) {
         r = { id: e.run, eng: e.eng, role: e.role, who: e.who, first: e.ts, events: [], begin: null, end: null }
@@ -39,7 +43,7 @@ export function useRuns() {
     }
     const connect = () => {
       ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/events')
-      ws.onopen = () => { runs.current.clear(); setConnected(true); bump() }
+      ws.onopen = () => { runs.current.clear(); lastSeq = 0; setConnected(true); bump() }   // the server replays everything
       ws.onmessage = (m) => {
         for (const line of String(m.data).split('\n')) {
           try { add(JSON.parse(line)) } catch { /* skip */ }

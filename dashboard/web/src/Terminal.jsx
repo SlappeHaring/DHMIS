@@ -20,7 +20,7 @@ function Terminal({ tab }) {
     term.loadAddon(fit)
     term.open(box.current)
     let ws, timer, dead = false
-    const send = (o) => ws && ws.readyState === 1 && ws.send(JSON.stringify(o))
+    const send = (o) => { if (!ws || ws.readyState !== 1) return false; ws.send(JSON.stringify(o)); return true }
     const resize = () => {
       if (!box.current || box.current.offsetParent === null) return
       try { fit.fit() } catch { return }
@@ -50,24 +50,24 @@ function Terminal({ tab }) {
 
   const sendLine = (e) => {
     e.preventDefault()
-    if (!msg) return
-    api.current.send({ t: 'in', d: msg })
+    if (!msg || state !== 'live') return   // not connected: keep the draft, nothing is lost
+    if (!api.current.send({ t: 'in', d: msg })) return
     setTimeout(() => api.current.send({ t: 'in', d: '\r' }), 50)
     setMsg('')
   }
 
   return (
-    <div className="term" onMouseDown={() => setTimeout(() => api.current.focus?.(), 0)}>
+    <div className="term">
       <div className="term-bar">
         <span className={'dot ' + state} /> <span className="muted">{state}</span>
         <span className="spacer" />
         <button onClick={() => api.current.send({ t: 'in', d: '\x1b' })} title="Send Esc">Esc</button>
         <button onClick={() => { if (confirm('Restart Claude in this tab? The running session ends.')) api.current.send({ t: 'restart' }) }}>Restart</button>
       </div>
-      <div className="term-box" ref={box} />
+      <div className="term-box" ref={box} onMouseDown={() => setTimeout(() => api.current.focus?.(), 0)} />
       <form className="term-input" onSubmit={sendLine}>
         <input value={msg} onChange={e => setMsg(e.target.value)} placeholder="Message Claude (handy on a phone)…" />
-        <button type="submit">Send</button>
+        <button type="submit" disabled={state !== 'live'} title={state !== 'live' ? 'not connected: your text is kept' : ''}>Send</button>
       </form>
     </div>
   )
