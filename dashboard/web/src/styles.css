@@ -73,6 +73,33 @@ aside { width:45%; min-width:360px; border-left:1px solid var(--line); display:f
 .hist-report { margin-top:4px; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .hist-actions { display:flex; gap:6px; margin-top:6px; }
 
+button.on { border-color:var(--blue); color:var(--blue); }
+button:disabled { opacity:.5; cursor:default; }
+
+/* Files panel: tree on the left, editor on the right (a phone shows one at a time) */
+.files { position:absolute; top:0; right:0; bottom:0; width:min(1100px, 100%); background:var(--panel); border-left:1px solid var(--line);
+  display:flex; flex-direction:column; z-index:10; box-shadow:-6px 0 18px #0008; }
+.files-head { display:flex; align-items:center; gap:6px; padding:8px 10px; border-bottom:1px solid var(--line); }
+.files-body { flex:1; display:flex; min-height:0; }
+.files-tree { width:280px; flex:none; overflow:auto; border-right:1px solid var(--line); padding:4px 0; }
+.tree-row { display:flex; align-items:center; gap:6px; padding:3px 8px; cursor:pointer; white-space:nowrap; }
+.tree-row:hover { background:#21262d; } .tree-row.active { background:#1f2a3a; color:var(--blue); }
+.tree-icon { width:12px; flex:none; color:var(--muted); text-align:center; }
+.tree-name { flex:1; overflow:hidden; text-overflow:ellipsis; }
+.files-edit { flex:1; display:flex; flex-direction:column; min-width:0; }
+.edit-bar { display:flex; align-items:center; gap:8px; padding:6px 10px; border-bottom:1px solid var(--line); }
+.edit-path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.unsaved { color:var(--yellow); }
+.files-back { display:none; }
+.conflict { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:8px 10px; background:#3d2e00; border-bottom:1px solid var(--yellow); }
+.editor { flex:1; resize:none; border:none; outline:none; padding:10px 12px; background:#0d1117; color:var(--text); tab-size:2;
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space:pre; overflow:auto; }
+
 @media (max-width: 800px) {
+  .files-tree { width:100%; border-right:none; }
+  .files.has-file .files-tree { display:none; }
+  .files:not(.has-file) .files-edit { display:none; }
+  .files-back { display:inline-block; }
+  .editor { font-size:14px; white-space:pre-wrap; }   /* no sideways scrolling on a phone */
   .react-flow__minimap, .react-flow__controls { display:none; }   /* pinch to zoom on a phone */
 }

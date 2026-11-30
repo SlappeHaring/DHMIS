@@ -110,22 +110,9 @@ def check_engagement_files(root, cmd, staged_too):
 def check_scope_gate(seg, root):
     """Executor runs need an authorised SCOPE.md (fail closed)."""
     if DELEGATE.search(seg) and EXECUTOR_ROLE.search(seg) and not re.search(r'(?:^|\s)(?:-h|--help)\b', seg):
-        state, names = _scope.status(root)
-        if state in ('none', 'unauthorised'):
-            block('no engagement has an authorised SCOPE.md (state: ' + state + '). Ask the user to fill in '
-                  'engagements/<name>/SCOPE.md first; no executor task runs while it says NOT AUTHORISED YET.')
-        if state == 'ambiguous':
-            block('several engagements exist (' + ', '.join(names) + '): confirm the active one with the user, then '
-                  'keep only that one under engagements/ authorised, or move the others away.')
-        bad = _scope.out_of_scope(root, seg)
-        if bad:
-            block('target(s) not in the authorised SCOPE.md: ' + ', '.join(bad[:8]) + '. Add them to SCOPE.md (the user '
-                  'does that) before any run.')
-        over = _scope.exec_allow_over_level(root, _scope.level(root))
-        if over:
-            block('PROJECT.md exec_allow has tools above this engagement\'s level: ' + ', '.join(over) + '. Lower '
-                  'exec_allow, or raise the level in SCOPE.md (you confirm the change).')
-
+        why = _scope.executor_block(root, seg)
+        if why:
+            block(why)
 
 def check_level(seg, root):
     """NOT USED for the Lead's own commands (the user wants Claude able to run every command; the level is a ceiling

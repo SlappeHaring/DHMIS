@@ -45,6 +45,19 @@ sudo apt install cargo rustc nodejs npm     # once
 > Other websites open in your browser can't use it: requests from another origin, or by a host *name* instead of an
 > IP / `localhost`, are refused (open it as `http://<ip>:8765`, not via a DNS name).
 
+## Files (per engagement)
+
+On an engagement tab, **Files** (top right) opens everything in `engagements/<name>/`: GOAL.md, SCOPE.md, findings,
+notes, scans, loot, the report. Click a file to edit it, **Save** or Ctrl+S to write it. **+ New file** makes a new one
+(folders in its path are created when you save).
+
+- If Claude or a worker changes the file while you have it open: no edits of yours yet → it reloads by itself;
+  unsaved edits → Save asks whether to keep yours or load theirs. Nothing is overwritten silently.
+- Binary files and files over 5 MB are listed but can't be opened. Symlinks are shown but never followed: the panel
+  can't reach anything outside the engagement folder.
+- Line endings and file permissions are kept as they were (a `chmod 600` file in `loot/` stays 600).
+- The `general` tab has no folder, so it has no Files button.
+
 ## How the cards get there
 
 Each tab starts `claude` with `DHMIS_ENGAGEMENT=<tab>`. `delegate.py` inherits it and writes every step of every run

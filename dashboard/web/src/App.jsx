@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import Canvas, { Stream } from './Canvas.jsx'
 import History from './History.jsx'
+import Files from './Files.jsx'
 
 const KEEP_SECONDS = 30   // a finished worker stays on the canvas this long, then moves to History
 import { GENERAL, runsForTab, useRuns } from './events.js'
@@ -38,7 +39,8 @@ export default function App() {
   const [tabs, setTabs] = useState([{ id: GENERAL, name: 'general' }])
   const [tab, setTab] = useState(() => localStorage.getItem('dhmis.tab') || GENERAL)
   const [modal, setModal] = useState(null)
-  const [showHistory, setShowHistory] = useState(false)
+  const [panel, setPanel] = useState(null)   // 'history' | 'files' | null: one side panel at a time
+  const [filesDirty, setFilesDirty] = useState(false)
   const [now, setNow] = useState(() => Date.now() / 1000)
   useEffect(() => { const t = setInterval(() => setNow(Date.now() / 1000), 2000); return () => clearInterval(t) }, [])
   const { runs, version, connected } = useRuns()
@@ -51,12 +53,19 @@ export default function App() {
   }, [])
 
   const pick = (id) => {
+    if (id === tab) return
+    if (filesDirty && !confirm('You have unsaved changes in the Files panel. Throw them away?')) return
     setTab(id); localStorage.setItem('dhmis.tab', id)
   }
   const open = useCallback((run, what) => setModal({ run, what }), [])
   const tabRuns = runsForTab(runs, tab)
   const onCanvas = tabRuns.filter(r => !r.end || now - r.end.ts < KEEP_SECONDS)
   const history = tabRuns.filter(r => r.end && now - r.end.ts >= KEEP_SECONDS).reverse()
+  const isEng = tabs.some(t => t.id === tab && t.engagement)
+  const toggle = (p) => {
+    if (panel === 'files' && filesDirty && !confirm('You have unsaved changes in the Files panel. Throw them away?')) return
+    setPanel(v => v === p ? null : p)
+  }
   const busy = (id) => runsForTab(runs, id).filter(r => !r.end).length
 
   return (
@@ -72,12 +81,14 @@ export default function App() {
         </nav>
         <span className="spacer" />
         <span className={'dot ' + (connected ? 'live' : 'reconnecting')} title="event stream" />
-        <button onClick={() => setShowHistory(v => !v)}>History{history.length ? ' (' + history.length + ')' : ''}</button>
+        {isEng && <button className={panel === 'files' ? 'on' : ''} onClick={() => toggle('files')}>Files</button>}
+        <button className={panel === 'history' ? 'on' : ''} onClick={() => toggle('history')}>History{history.length ? ' (' + history.length + ')' : ''}</button>
       </header>
       <main>
         <div className="canvas-wrap">
           <Canvas tab={tab} runs={onCanvas} version={version + ':' + onCanvas.length} open={open} historyCount={history.length} />
-          {showHistory && <History runs={history} open={open} close={() => setShowHistory(false)} />}
+          {panel === 'history' && <History runs={history} open={open} close={() => setPanel(null)} />}
+          {panel === 'files' && isEng && <Files key={tab} tab={tab} close={() => setPanel(null)} setDirty={setFilesDirty} />}
         </div>
       </main>
       {modal && <Modal {...modal} run={runs.get(modal.run.id) || modal.run} close={() => setModal(null)} />}

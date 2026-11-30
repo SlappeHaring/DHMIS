@@ -39,6 +39,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,7 @@ from pathlib import Path
 
 AGENT_DIR = Path(__file__).resolve().parent      # agent/: this script, bases/, roles/
 ROOT = AGENT_DIR.parent                           # project root: workers work here
+HOOKS_DIR = Path(__file__).resolve().parents[1] / '.claude' / 'hooks'   # _scope.py, shared with the hooks
 IS_WIN = os.name == 'nt'
 
 CONFIG = json.loads((AGENT_DIR / 'models.json').read_text(encoding='utf-8-sig'))   # models, families: edit that file
@@ -402,6 +404,18 @@ AUTH_PREAMBLE = (
 )
 
 
+def executor_block(task):
+    """Why an executor run must not start ('' = it may): the same scope gate as the shell hook, run here too so it
+    holds however delegate.py is started. The task text is checked for out-of-scope IPs and URLs. Fail closed."""
+    try:
+        if str(HOOKS_DIR) not in sys.path:
+            sys.path.insert(0, str(HOOKS_DIR))
+        import _scope
+    except Exception as e:   # noqa: BLE001  the scope checks can't load: nothing runs
+        return f"the scope checks (.claude/hooks/_scope.py) can't be loaded: {e}"
+    return _scope.executor_block(ROOT, task, strict_hosts=False)
+
+
 def build_prompt(task, base, role, role_body, rules, proj, notes, includes, conversation, check=None):
     if not conversation:
         if role_body:
@@ -460,12 +474,52 @@ def git_snapshot(root):
         except OSError:
             digest = None   # deleted
         snap[path] = (xy, digest)
+    snap.update(engagement_snapshot(root))   # git-ignored, but the work that matters most here
+    return snap
+
+
+ENG_HASH_MAX = 4 * 1024 * 1024   # engagement files up to this size are hashed; bigger ones (pcaps, big scans): size + mtime
+
+
+def engagement_snapshot(root):
+    """Every file under engagements/<name>/ (git ignores them on purpose, so git status never shows a worker's edit
+    to a finding or report) -> {path: ('EN', signature)}. _TEMPLATE and symlinks are skipped."""
+    snap = {}
+    base = Path(root) / 'engagements'
+    try:
+        names = [p for p in base.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(('_', '.'))]
+    except OSError:
+        return snap
+    for eng in names:
+        for d, dirs, files in os.walk(eng):
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not os.path.islink(os.path.join(d, x))]
+            for f in files:
+                full = os.path.join(d, f)
+                try:
+                    st = os.lstat(full)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if st.st_size <= ENG_HASH_MAX:
+                        with open(full, 'rb') as fh:
+                            sig = hashlib.sha1(fh.read()).hexdigest()
+                    else:
+                        sig = f'{st.st_size}:{st.st_mtime_ns}'
+                except OSError:
+                    continue
+                snap[os.path.relpath(full, str(root)).replace('\\', '/')] = ('EN', sig)
     return snap
 
 
 def changed_since(before, after):
-    """['?? new.py', ' M edited.py', '-- back_to_clean.py'] for everything that differs between two snapshots."""
-    out = [f'{after[p][0]} {p}' for p in sorted(after) if after[p] != before.get(p)]
+    """['?? new.py', ' M edited.py', '-- back_to_clean.py'] for everything that differs between two snapshots.
+    Engagement files (engagement_snapshot) show the same way: ?? new, ' M' changed, -- gone."""
+    out = []
+    for p in sorted(after):
+        if after[p] != before.get(p):
+            xy = after[p][0]
+            if xy == 'EN':
+                xy = ' M' if p in before else '??'
+            out.append(f'{xy} {p}')
     return out + [f'-- {p}' for p in sorted(before) if p not in after]
 
 
@@ -538,21 +592,32 @@ def _run(cmd, *, shell=False, stdin_bytes=None, env=None, timeout=None, watch=No
                             stderr=subprocess.STDOUT if keep_stderr else subprocess.DEVNULL, env=env, cwd=str(ROOT), **kw)
     start = time.monotonic()
     why, pending = None, b''
-    while True:
-        try:
-            proc.wait(timeout=0.5 if log else 3)
-            break
-        except subprocess.TimeoutExpired:
-            pass
-        if tail_f:
-            pending = log.feed(pending + tail_f.read())
-        if timeout and time.monotonic() - start >= timeout:
-            why = 'timeout'
-        elif watch and watch():
-            why = 'stopped'
-        if why:
-            kill_tree(proc)
-            break
+    global _CHILD
+    _CHILD = proc   # so a SIGTERM handler can stop it too
+    try:
+        while True:
+            try:
+                proc.wait(timeout=0.5 if log else 3)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if tail_f:
+                pending = log.feed(pending + tail_f.read())
+            if timeout and time.monotonic() - start >= timeout:
+                why = 'timeout'
+            elif watch and watch():
+                why = 'stopped'
+            if why:
+                kill_tree(proc)
+                break
+    except BaseException:   # Ctrl-C (the worker is in its own session, so it never sees it) or any error
+        kill_tree(proc)
+        for f in (tail_f, out_f, in_f):
+            if f:
+                f.close()
+        raise
+    finally:
+        _CHILD = None
     if tail_f:
         log.feed(pending + tail_f.read(), final=True)
         tail_f.close()
@@ -815,7 +880,7 @@ class Live:
             rec.update(extra)
             self.began = self.began or kind == 'begin'
             self.ended = self.ended or kind == 'end'
-            fd = os.open(self.events, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            fd = os.open(self.events, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, (json.dumps(rec, ensure_ascii=False) + '\n').encode('utf-8'))
             finally:
@@ -1423,7 +1488,13 @@ def main(argv=None):
             pass
     a = parse_args(argv)
     os.chdir(ROOT)
-    (ROOT / '.worker').mkdir(exist_ok=True)   # git-ignored, so missing in a fresh clone
+    worker_dir = ROOT / '.worker'
+    worker_dir.mkdir(mode=0o700, exist_ok=True)   # git-ignored, so missing in a fresh clone
+    if not IS_WIN:   # full prompts, raw output and events live here: owner only, also in an older folder
+        try:
+            os.chmod(worker_dir, 0o700)
+        except OSError:
+            pass
 
     proj, notes, private = parse_project('')
     if (ROOT / 'PROJECT.md').exists():
@@ -1497,9 +1568,16 @@ def main(argv=None):
         clean_schema = ROOT / '.worker' / f'schema-{uuid.uuid4().hex[:8]}.json'
         clean_schema.write_text(json.dumps(schema), encoding='utf-8')
         a.schema = str(clean_schema)
-    task = read_text(a.task_file) if a.task_file else a.task
+    if a.task_file:   # the same rules as --include: inside the project, never a secret file
+        task = read_text(ROOT / project_path(a.task_file, '--task-file'))
+    else:
+        task = a.task
     if not task:
         raise Fail('Give --task "..." or --task-file <path>.', 2)
+    if base == 'executor':   # acts on targets: the engagement must be authorised, in its window, the task in scope
+        why = executor_block(task)
+        if why:
+            raise Fail('executor not started: ' + why, 4)
     rules = read_text(AGENT_DIR / 'bases' / f'{base}.md')
 
     # The check is run here, never by a worker. Reviewer: before, so it can read the result.
@@ -1609,6 +1687,7 @@ def main(argv=None):
             res['error'] = ((res.get('error') or '') + ' | NO WEB LOOKUP: the worker searched nothing, so any URL it names '
                             'was not read in this run (recon.py merge marks those CVEs unverified).').strip(' |')
     own, outside = split_scope(changed_since(before, git_snapshot(ROOT)), a.files)
+    res.update({'engagement': live.engagement, 'task_title': lead_task.strip().split('\n', 1)[0][:200]})
     res.update({'role': a.role, 'seconds': int(time.monotonic() - start), 'tried': tried, 'run_file': run_file,
                 'log_file': f'.worker/run-{run_id}.log',
                 'model': w['m'], 'family': family(w['m']), 'after': a.after,
@@ -1659,6 +1738,7 @@ def main(argv=None):
     return int(res['code'])
 
 
+_CHILD = None  # the worker process _run is waiting on, if any
 _LIVE = None   # the running Live, so an early exit can still close its dashboard card
 
 
@@ -1671,6 +1751,8 @@ def _watch_run(live):
     atexit.register(lambda: live.close(-1, 'delegate.py exited before the run finished'))
     if hasattr(signal, 'SIGTERM'):
         def on_term(signum, frame):
+            if _CHILD is not None:
+                kill_tree(_CHILD)   # it runs in its own session: SIGTERM to us never reaches it
             live.close(-1, 'stopped (SIGTERM) before the run finished')
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGTERM)

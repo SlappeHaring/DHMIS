@@ -181,6 +181,71 @@ class SessionStart(Base):
         self.assertNotIn('10.10', out)
 
 
+class TemplateLevel(Base):
+    """The level as people actually fill it in: the shipped template, placeholder replaced by `2` (backticks kept)."""
+
+    def filled(self, level_text):
+        t = TEMPLATE_SCOPE.replace('NOT AUTHORISED YET', 'authorised')
+        t = t.replace('**(yes / no)** — `no`', '**(yes / no)** — `yes`')
+        t = t.replace('`<1 recon / 2 scan / 3 exploit / 4 god-mode>`', level_text)
+        self.assertNotEqual(t, TEMPLATE_SCOPE)
+        return t
+
+    def test_backticked_level_from_template(self):
+        for lvl in (1, 2, 3, 4):
+            with self.subTest(lvl=lvl):
+                self.engagement('lab', self.filled(f'`{lvl}`'))
+                self.assertTrue(_scope.authorised(self.filled(f'`{lvl}`')))
+                self.assertEqual(_scope.level(self.tmp), lvl)
+
+    def test_plain_and_bold_level(self):
+        for txt in ('3', '**3**', '`3 exploit`'):
+            with self.subTest(txt=txt):
+                self.engagement('lab', self.filled(txt))
+                self.assertEqual(_scope.level(self.tmp), 3)
+
+    def test_placeholder_left_in_is_level_1(self):
+        t = TEMPLATE_SCOPE.replace('NOT AUTHORISED YET', 'authorised').replace('**(yes / no)** — `no`', '**(yes / no)** — `yes`')
+        self.engagement('lab', t)
+        self.assertEqual(_scope.level(self.tmp), 1)
+
+
+class WindowAndPolicy(Base):
+    def test_window(self):
+        import datetime
+        t = lambda w: OK_SCOPE.replace('## In scope', '- Engagement window: ' + w + ' (nothing before or after)\n## In scope')
+        day = datetime.date(2026, 6, 15)
+        self.assertEqual(_scope.window_problem(t('`<start>` to `<end>`'), day), '')
+        self.assertEqual(_scope.window_problem(OK_SCOPE, day), '')                              # no window line
+        self.assertEqual(_scope.window_problem(t('`2026-06-01` to `2026-06-15`'), day), '')     # end day counts
+        self.assertIn('ended on 2026-06-14', _scope.window_problem(t('2026-06-01 to 2026-06-14'), day))
+        self.assertIn('starts on 2026-07-01', _scope.window_problem(t('2026-07-01 to 2026-07-31'), day))
+        self.assertIn("can't be read", _scope.window_problem(t('June'), day))
+        self.assertIn("can't be read", _scope.window_problem(t('2026-02-30 to 2026-03-01'), day))
+
+    def test_expired_window_blocks_executor_hook(self):
+        self.engagement('lab', OK_SCOPE.replace('## In scope', '- Engagement window: 2020-01-01 to 2020-01-02\n## In scope'))
+        (self.tmp / 'PROJECT.md').write_text('```settings\nexec_allow: nmap\n```\n')
+        self.assertEqual(self.shell('python agent/delegate.py --role executor --task-file .worker/t.md'), 2)
+
+    def test_bad_policy_fails_closed(self):
+        for text in ('{not json', '{"tool_level": {}}', '{"tool_level": {"2": ["nmap"]}}'):
+            with self.subTest(text=text):
+                p = self.tmp / 'levels.json'
+                p.write_text(text)
+                tables, err = _scope.load_levels(p)
+                self.assertTrue(err)
+                self.assertEqual(tables['tool_level'], {})
+        self.assertEqual(_scope.load_levels(_scope.LEVELS_FILE)[1], '')
+        from unittest import mock
+        with mock.patch.object(_scope, 'LEVELS_ERROR', 'levels.json: broken'):
+            self.assertGreater(_scope.required_level('ls'), 4)
+            self.assertGreater(_scope.mcp_required_level('mcp__hexstrike__nmap_scan'), 4)
+            self.assertTrue(_scope.destructive_hit('echo hi'))
+            self.engagement('lab', OK_SCOPE)
+            self.assertIn('scope_levels.json', _scope.executor_block(self.tmp, 'nmap 10.10.10.5'))
+
+
 class Levels(Base):
     """The level gates the workers only: the Lead (Claude) may run every command itself, at any level."""
 

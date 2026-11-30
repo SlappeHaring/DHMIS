@@ -10,10 +10,27 @@ import shlex
 from pathlib import Path
 from urllib.parse import urlparse
 
-try:
-    LEVELS = json.loads((Path(__file__).resolve().parents[2] / 'agent' / 'scope_levels.json').read_text(encoding='utf-8-sig'))
-except (OSError, ValueError):
-    LEVELS = {'levels': {}, 'tool_level': {}, 'destructive_patterns': {'patterns': []}}
+LEVELS_FILE = Path(__file__).resolve().parents[2] / 'agent' / 'scope_levels.json'
+_EMPTY_LEVELS = {'levels': {}, 'tool_level': {}, 'destructive_patterns': {'patterns': []}}
+
+
+def load_levels(path):
+    """-> (the policy tables, error). error '' when it is fine. Never raises: every hook imports this file, and a
+    hook that crashes doesn't block anything. An unreadable policy is reported instead, and the gates below fail
+    closed on it (LEVELS_ERROR)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+        if not isinstance(data, dict) or not isinstance(data.get('tool_level'), dict) or not data['tool_level']:
+            raise ValueError('no tool_level table')
+        if not ((data.get('destructive_patterns') or {}).get('patterns')):
+            raise ValueError('no destructive_patterns.patterns list')
+        return data, ''
+    except (OSError, ValueError, TypeError) as e:
+        return _EMPTY_LEVELS, f'{Path(path).name}: {e}'
+
+
+LEVELS, LEVELS_ERROR = load_levels(LEVELS_FILE)
+POLICY_BROKEN = 999   # the level a command "needs" while the policy can't be read: above every engagement
 
 IPV4 = re.compile(r'(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?:/(\d{1,2}))?(?![\w.])')
 URL = re.compile(r'\b[a-z][a-z0-9+.-]*://[^\s"\'<>]+', re.I)
@@ -113,8 +130,9 @@ def targets_in(text, strict_hosts=True):
     return ips, hosts
 
 
-def out_of_scope(root, text):
-    """Targets in text that an authorised engagement's SCOPE.md does not list. [] when all are in scope."""
+def out_of_scope(root, text, strict_hosts=True):
+    """Targets in text that an authorised engagement's SCOPE.md does not list. [] when all are in scope.
+    strict_hosts=False: only IPs and URL hosts (for prose, where 'e.g.' or a file name would look like a host)."""
     nets, hosts = [], set()
     for e in engagements(root):
         body = read(e / 'SCOPE.md')
@@ -122,7 +140,7 @@ def out_of_scope(root, text):
             n, h = parse_targets(body)
             nets += n
             hosts |= h
-    ips, names = targets_in(text)
+    ips, names = targets_in(text, strict_hosts)
     bad = []
     for ip in ips:
         try:
@@ -259,7 +277,9 @@ def _max_known_level():
 def required_level(text):
     """Minimum engagement level a command needs: the highest tier among EVERY program it runs, so a benign first
     word can't smuggle a gated tool past (e.g. 'ls; nmap ...'). 0 = ungated. A command that can't be parsed safely
-    is treated as needing the top known level (fail closed)."""
+    is treated as needing the top known level (fail closed). Policy unreadable: nothing passes."""
+    if LEVELS_ERROR:
+        return POLICY_BROKEN
     progs = command_programs(text)
     if progs is None:
         return _max_known_level()
@@ -271,6 +291,8 @@ def required_level(text):
 
 def mcp_required_level(tool_name):
     """Minimum level a HexStrike MCP tool needs, matched by tool name (e.g. mcp__hexstrike__nmap_scan -> 2)."""
+    if LEVELS_ERROR:
+        return POLICY_BROKEN
     tn = (tool_name or '').lower().replace('_', '').replace('-', '').replace('.', '')
     best = 0
     for lvl, tools in (LEVELS.get('tool_level') or {}).items():
@@ -284,6 +306,8 @@ def mcp_required_level(tool_name):
 
 def destructive_hit(text):
     """The first destructive pattern the text matches (refused below god-mode), else ''."""
+    if LEVELS_ERROR:
+        return 'scope policy unreadable (' + LEVELS_ERROR + ')'
     for p in ((LEVELS.get('destructive_patterns') or {}).get('patterns') or []):
         try:
             if re.search(p, text, re.I):
@@ -303,7 +327,8 @@ def level(root):
     for e in engagements(root):
         body = read(e / 'SCOPE.md')
         if authorised(body):
-            m = re.search(r'^\s*[-*]*\s*\**level\b\**\s*[:\-—]\s*`?\**\s*([1-4])', body, re.I | re.M)
+            # '- **Level:** `2`' (the template), '- **Level:** 2', 'Level: **2**', '**Level**: `2`' ...
+            m = re.search(r'^\s*[-*]*\s*\**level\b\**\s*[:\-—]\**[`*\s]*([1-4])', body, re.I | re.M)
             return int(m.group(1)) if m else 1
     return 1
 
@@ -321,3 +346,59 @@ def exec_allow_over_level(root, lvl):
         if r > lvl:
             over.append(Path(t).name + ' (needs L' + str(r) + ')')
     return over
+
+
+_UNSET_WINDOW = re.compile(r'^\W*(?:none|n/?a|-+|tbd)?\W*$', re.I)
+_DATE = re.compile(r'\b(\d{4})-(\d{2})-(\d{2})\b')
+
+
+def window_problem(scope_text, today=None):
+    """Why the SCOPE.md engagement window rules a run out ('' = it doesn't). Dates as YYYY-MM-DD, the end date
+    counts as a whole day. Not filled in (the template's <start>/<end> left, or the line missing): no limit."""
+    import datetime
+    m = re.search(r'^[^\n]*engagement window[^:\n]*:(.*)$', scope_text or '', re.I | re.M)
+    if not m:
+        return ''
+    val = re.sub(r'\(.*?\)', '', m.group(1)).replace('`', '').strip()
+    if '<start>' in val or '<end>' in val or _UNSET_WINDOW.match(val):
+        return ''
+    dates = _DATE.findall(val)
+    try:
+        start, end = [datetime.date(int(y), int(mo), int(d)) for y, mo, d in dates] if len(dates) == 2 else (None, None)
+    except ValueError:
+        start = end = None
+    if start is None:
+        return ("the engagement window in SCOPE.md can't be read (" + val[:60] + '): write it as YYYY-MM-DD to YYYY-MM-DD')
+    today = today or datetime.date.today()
+    if today < start:
+        return 'the engagement window only starts on ' + start.isoformat()
+    if today > end:
+        return 'the engagement window ended on ' + end.isoformat()
+    return ''
+
+
+def executor_block(root, text, strict_hosts=True):
+    """Why a worker that acts on targets (the executor base) must not start now; '' = it may. Fail closed.
+    Shared by the shell hook (on the command line) and delegate.py itself (on the task text)."""
+    if LEVELS_ERROR:
+        return ('the scope policy agent/scope_levels.json can\'t be read (' + LEVELS_ERROR + '): no executor runs '
+                'until it is fixed.')
+    state, names = status(root)
+    if state in ('none', 'unauthorised'):
+        return ('no engagement has an authorised SCOPE.md (state: ' + state + '). Ask the user to fill in '
+                'engagements/<name>/SCOPE.md first; no executor task runs while it says NOT AUTHORISED YET.')
+    if state == 'ambiguous':
+        return ('several engagements exist (' + ', '.join(names) + '): confirm the active one with the user, then '
+                'keep only that one under engagements/ authorised, or move the others away.')
+    why = window_problem(read(Path(root) / 'engagements' / names[0] / 'SCOPE.md'))
+    if why:
+        return names[0] + ': ' + why + '. Nothing runs outside the window; the user updates SCOPE.md.'
+    bad = out_of_scope(root, text, strict_hosts)
+    if bad:
+        return ('target(s) not in the authorised SCOPE.md: ' + ', '.join(bad[:8]) + '. Add them to SCOPE.md (the user '
+                'does that) before any run.')
+    over = exec_allow_over_level(root, level(root))
+    if over:
+        return ('PROJECT.md exec_allow has tools above this engagement\'s level: ' + ', '.join(over) + '. Lower '
+                'exec_allow, or raise the level in SCOPE.md (you confirm the change).')
+    return ''

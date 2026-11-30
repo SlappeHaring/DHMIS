@@ -1,0 +1,47 @@
+# Checks every pull request and every push to main: the Python tests, the dashboard page build and the Rust tests.
+# Read-only: it never writes to the repository (releases are dashboard-release.yml).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']   # 3.11: the oldest the tests run on (tomllib)
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Tests (agent/ and the hooks)
+        run: python -m unittest discover -s agent/tests
+
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: dashboard/web/package-lock.json
+      - name: Build the page (the program embeds web/dist, so this comes first)
+        working-directory: dashboard/web
+        run: npm ci --no-audit --no-fund && npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: dashboard
+      - name: Rust tests
+        run: cargo test --locked
