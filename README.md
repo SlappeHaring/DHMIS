@@ -1,7 +1,7 @@
 # DHMIS: an AI pentest team, Claude leading
 
 A working folder for an **authorised** penetration-testing engagement, where **Claude leads** and **cheaper AI models
-do the work**. It is the cyber fork of the [Multi-Agent](https://github.com/rookmelder/Multi-Agent) template: same
+do the work**. It is the cyber fork of the [Multi-Agent](https://github.com/SlappeHaring/Multi-Agent) template: same
 safety engine, plus one new capability — an **executor** that can run security tools — kept in its own repo so that
 command-running never lands in your safe app/game projects.
 
@@ -11,6 +11,38 @@ command-running never lands in your safe app/game projects.
 > `engagements/<name>/SCOPE.md` lists the authorised
 > targets; **every run reads it, and nothing outside it is ever touched.** Testing systems you are not authorised to
 > test is illegal. Run the whole thing on an isolated VM (Kali); nothing leaves it.
+
+## Why would you want this?
+
+- **No API keys?** No pay-per-token bills you can't predict?
+- **Only subscriptions?** Claude, ChatGPT Plus, Google AI Pro, and you're already paying for them?
+- **Still want to use them as a team of pentest agents?** One smart lead, several cheap workers, all on those plans?
+
+**I got you.** DHMIS turns the subscriptions you already have into a small AI pentest team.
+Claude plans, checks and writes up, and cheaper models (Gemini through agy, GPT through Codex) do the legwork.
+You pay no extra per token and need no API keys.
+
+### Built with security first
+
+AI agents that run scanners and exploits must never go off the rails, so every worker is kept in check.
+They can only do their one job, only against targets you authorised. Some examples:
+
+- **Scope is law:** every engagement has a `SCOPE.md` with the authorised targets. Hooks block executor and
+  HexStrike runs against anything outside it.
+- **Scope levels:** 1 recon · 2 scan · 3 exploit · 4 god-mode. A worker tool above the level is refused, and DoS or
+  destructive tools are blocked below level 4.
+- **Only one worker type runs commands:** the executor, and only the tools on its allowlist (`exec_allow`).
+  `nmap x; rm -rf ~`, `bash -c "..."`, `$(...)` tricks or a fake `./nmap` stop the worker on the spot.
+- **Budgets and loop detection:** at most 100 commands per run (`--max-commands`), and a worker that repeats the
+  same command is stopped.
+- **Everything is logged:** every command and its full output lands in `.worker/`, so nothing runs unseen.
+- **No leaks to the web:** only researcher workers may search the web, and a search that contains an IP, hostname or
+  engagement name is stopped live (`WEB LEAK`).
+- **Secrets stay secret:** `.env` files, keys and credentials are never sent to a worker.
+- **Engagement data stays out of git:** scans, loot and findings are git-ignored, and hooks refuse to commit them.
+- **Sandboxed workers:** no files outside the project, no git, and (except the executor) no commands.
+- **Claude reviews before anything risky runs:** every PoC is checked by a security-reviewer and by Claude before the
+  executor goes near a target.
 
 ## The idea in one paragraph
 
