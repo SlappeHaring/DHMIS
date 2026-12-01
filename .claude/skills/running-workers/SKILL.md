@@ -50,3 +50,12 @@ A run past `max_agy` / `max_codex` / `max_claude` (PROJECT.md; defaults 3 / 2 / 
 ## Private projects, Codex and Claude workers
 `private:` anything but `no` = private: agy, Codex and Claude (`private_ok`); keep `yes`. Until the smoke test in
 `agent/setup/codex.md` passed, check every Codex run by hand.
+
+## Writing a task (base rules, role rules and PROJECT notes are added automatically)
+- **Goal** (1 sentence), **Files** (exact paths to create/change), **Spec** (exact: signatures, formulas, messages,
+  wording, edge cases), **Must cover:** (cases the tests or the text must handle).
+- Paste the spec and `--include` the files it needs: each extra call resends ~5-20k tokens.
+- Create new folders yourself before delegating: workers can't make folders.
+- Exact and complete; never vague about behaviour. Never "Done when: tests pass"; write "Must cover: ...".
+- Reviewer task: the checklist is in its rules. Add 2-4 questions about the riskiest part, paste the spec section
+  and the diff, and `--include` each changed file.

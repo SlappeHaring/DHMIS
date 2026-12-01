@@ -48,12 +48,6 @@ No API keys either way. Only the **executor** base runs commands; every other ba
 - **Researcher** base: the only one with **web access** (search + read pages), no files, no commands. It must never put
   an IP, hostname or engagement name in a search/URL: `delegate.py` stops it live if it does (WEB LEAK, exit 4), and
   stops any other base that touches the web. Every fact needs its source.
-- Cyber roles: **host-researcher** (researcher: one scanned host from `recon.py research`: what it is, value, which
-  CVEs really apply, JSON out), **cve-researcher** (researcher: one-off CVE checks for a service list),
-  **recon-analyst** (scribe: raw tool output -> short findings), **exploit-builder** (builder: a PoC for one vuln, for
-  you to review), **executor** (runs allowlisted tools), **security-reviewer** (reviewer: audits a PoC before it runs),
-  **finding-scribe** (scribe: one confirmed finding into `templates/finding.yaml`), **report-scribe** (the report).
-  Generic helpers: builder, tester, reviewer.
 - **Among workers, only the executor runs commands**, ONLY the tools in `PROJECT.md` `exec_allow`. Every program in
   a command must be on it; commands are checked live and a breach, loop or going over `--max-commands` stops the
   worker (exit 4). In claude mode Claude Code's own permission rules also limit its Bash to those tools.
@@ -65,26 +59,9 @@ No API keys either way. Only the **executor** base runs commands; every other ba
   review, hard PoCs). Sonnet may build too.
 - Models for new roles: `agent/MODELS.md`. Models, families and harness rules the script knows: `agent/models.json`.
 
-## Recon pipeline (scan -> hosts -> research -> rank -> split the work)
-Needs SCOPE level 2 (scan) or higher: discover and scan are active (recon.py warns at level 1). You never read raw
-scan output. `agent/recon.py` (settings and scoring in `agent/recon.yaml`) does the mechanical part:
-1. `python agent/recon.py discover` → nmap host discovery on every SCOPE.md target; raw output in
-   `engagements/<name>/scans/`; one `hosts/<ip>/host.yaml` per live in-scope host. Hosts outside SCOPE.md are listed
-   under `out_of_scope` in `hosts/index.yaml` and never scanned: tell the user.
-2. `python agent/recon.py scan` → one full port/version/vulners scan per host, `parallel` at a time; searchsploit
-   per service; CVEs only from tool output. (`all` = discover + scan. `import FILE.xml` = an nmap XML you ran.)
-3. `python agent/recon.py research` → one task per scanned host (labels like `host-03`, never IPs) + the
-   `delegate.py --role host-researcher ... --schema agent/schemas/host-research.json` commands. Run them in the
-   background (the worker cap queues them), then `python agent/recon.py merge <label> <run id>` for each: the result
-   goes into `host.yaml`; CVEs without a source are dropped.
-4. `python agent/recon.py status` → the ranked table. The score is a formula (worst CVSS, public exploit, CISA KEV,
-   services, role such as domain controller, the researcher's value); tiers in `recon.yaml`.
-5. Split the work by tier:
-   - **big fish**: you and the user together, step by step.
-   - **medium**: the strongest workers: `codex:gpt-6-astra:high` / agy Opus (exploit-builder, security-reviewer).
-   - **small**: agy Opus/Sonnet or Gemini Flash; claude mode: Sonnet.
-   Every exploit PoC still gets `security-reviewer` AND your own review before the executor runs it, whatever the tier.
-6. Each confirmed finding → `finding-scribe` fills a copy of `templates/finding.yaml` in `findings/`; you check it.
+## Recon pipeline
+Needs SCOPE level 2 (scan) or higher. `agent/recon.py` (discover → scan → research → merge → status) and the
+split of work by tier: the **engagement-loop** skill. You never read raw scan output.
 
 ## Team size (the worker cap)
 At most `max_agy` (default 3), `max_codex` (2) and `max_claude` (3) workers at once (`PROJECT.md`). `delegate.py`
@@ -126,14 +103,8 @@ Borrowed from PentAGI's long-run discipline, without its infra. Keep runs cheap 
   `SCOPE.md` first — never let it spin.
 - **Memory of what worked.** Reusable, non-sensitive lessons about the setup go in `agent/notes/` (one note + one README line). Real findings go in `engagements/<name>/findings/`.
 
-## Writing a task (base rules, role rules and PROJECT notes are added automatically)
-- **Goal** (1 sentence), **Files** (exact paths to create/change), **Spec** (exact: signatures, formulas, messages,
-  wording, edge cases), **Must cover:** (cases the tests or the text must handle).
-- Paste the spec and `--include` the files it needs: each extra call resends ~5-20k tokens.
-- Create new folders yourself before delegating: workers can't make folders.
-- Exact and complete; never vague about behaviour. Never "Done when: tests pass"; write "Must cover: ...".
-- Reviewer task: the checklist is in its rules. Add 2-4 questions about the riskiest part, paste the spec section
-  and the diff, and `--include` each changed file.
+## Writing a task
+Goal, Files, Spec, Must cover; paste the spec and `--include` what it needs: the **running-workers** skill.
 
 ## Where engagement data goes (`engagements/<name>/`, NOT git)
 Everything about a live engagement lives under `engagements/<name>/` and is **git-ignored** — this repo is public, so
@@ -162,6 +133,8 @@ its `GOAL.md`, `SCOPE.md`, scan output, loot, findings and report must never be 
 - Tell the user which roles/models did what and what you changed after review.
 
 ## Keeping the setup up to date
+- Notice something in the repo that could be done better (not engagement data)? Add one plain-language line to
+  `IMPROVEMENTS.md`: what, where, why. Keep it short; remove a line once it is done.
 - New measurement or lesson about the setup → a new note in `agent/notes/` + one line in its `README.md`.
 - A model gets better/worse → `agent/MODELS.md` and the `models:` lines of the affected roles. A new model, provider
   or limit → `agent/models.json`. (The template's benchmark suite was removed in this cyber fork; record model
