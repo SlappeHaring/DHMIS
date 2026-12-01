@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "hexstrike": {
+      "type": "stdio",
+      "command": "bash",
+      "args": [
+        "${CLAUDE_PROJECT_DIR:-.}/agent/setup/hexstrike_mcp.sh"
+      ],
+      "env": {
+        "HEXSTRIKE_DIR": "${HEXSTRIKE_DIR:-}",
+        "HEXSTRIKE_PORT": "${HEXSTRIKE_PORT:-8888}"
+      }
+    }
+  }
+}
