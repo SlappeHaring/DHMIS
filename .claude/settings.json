@@ -23,6 +23,9 @@
       "Read(**/credentials.json)"
     ]
   },
+  "enabledMcpjsonServers": [
+    "hexstrike"
+  ],
   "hooks": {
     "SessionStart": [
       {

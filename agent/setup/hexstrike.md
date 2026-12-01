@@ -22,11 +22,17 @@ the **isolated Kali VM only** — never expose it off the lab network.
    ```
 
 ## 2. Connect the Lead (Claude Code) over MCP
-Add HexStrike as an MCP server for this project, e.g.:
-```bash
-claude mcp add hexstrike -- python3 /path/to/hexstrike/hexstrike_mcp.py --server http://127.0.0.1:8888
-```
-(or the stdio/HTTP form its README gives). Then `/mcp` in Claude Code should list the HexStrike tools. The Lead can
+Nothing to do: the project's `.mcp.json` adds a `hexstrike` server to every Claude session started in this folder,
+and `.claude/settings.json` (`enabledMcpjsonServers`) approves it, so there is no prompt. It runs
+`agent/setup/hexstrike_mcp.sh`, which:
+- finds HexStrike in `$HEXSTRIKE_DIR`, `/usr/share/hexstrike-ai`, `/opt/hexstrike-ai`, `~/hexstrike-ai` or next to
+  this repo (set `HEXSTRIKE_DIR` if yours is elsewhere), and uses its venv if it has one;
+- starts the server on 127.0.0.1 (`HEXSTRIKE_PORT`, default 8888) if it isn't up yet; log in
+  `.worker/hexstrike-server.log`;
+- runs `hexstrike_mcp.py --server http://127.0.0.1:<port>`.
+
+`/mcp` in Claude Code should list the HexStrike tools; if it says "failed", run
+`bash agent/setup/hexstrike_mcp.sh` yourself to see why. The Lead can
 now run tools directly — the simplest path for enumeration you watch live.
 
 ## 3. (Optional) give the executor worker MCP access
